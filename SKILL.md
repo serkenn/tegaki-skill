@@ -84,7 +84,10 @@ node "$SKILL/scripts/tegaki.mjs" host [--load els.json] [--save out.json] [--roo
 - 既に別のホストがいる部屋 ID を `--room` で指定すると 409 で終わる。
 - `--paint ghosts.json` で色付きの線を出せる（`[{ "color": "green|purple|pink|brown", "p": [x,y,...], "w": 段 }]`）。
   ゲストは参加者のゴーストを `PEERS[lane % 4]`（緑・紫・ピンク・茶）で描くので、名簿（`{t:'r'}`）に誰もいない lane を混ぜ、
-  その lane 名義（`by`）でゴーストを送る。保存されない一時表示で、ホストが動いている間だけ見える。1 lane につき折れ線 1 本、使える lane は 15 まで。
+  その lane 名義（`by`）でゴーストを送る。保存されない一時表示で、ホストが動いている間だけ見える。1 lane につき折れ線 1 本。
+  使うのは `--paint-from`（既定 3）〜15 の lane で、それより下は本物のゲスト用に空けておく。ファイルを書き換えると読み直してゲストに送り直す。
+- 画像を色付きで出すには `fourier image --paint-out ghosts.json [--preview c.svg] [--min-len 8]`。線ごとに画像のその場所の色を
+  4 色の近いものに振り分け、色ごとに近い順につないで、つなぎ目の長い所で切って lane の数の折れ線にする（つなぎ目も描かれる）。
 
 ## 要素の形（`add` に渡す JSON）
 

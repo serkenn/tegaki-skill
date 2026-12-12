@@ -42,7 +42,7 @@ export function loadImage(path) {
 // Grayscale on white, box-downscaled so the longer side is at most `max`.
 function gray(img, max) {
   const s = Math.max(1, Math.max(img.w, img.h) / max), w = Math.max(8, Math.round(img.w / s)), h = Math.max(8, Math.round(img.h / s));
-  const g = new Float32Array(w * h), n = new Float32Array(w * h);
+  const g = new Float32Array(w * h), n = new Float32Array(w * h), rgb = new Float32Array(w * h * 3);
   for (let y = 0; y < img.h; y++) {
     const gy = Math.min(h - 1, Math.floor((y * h) / img.h));
     for (let x = 0; x < img.w; x++) {
@@ -50,10 +50,11 @@ function gray(img, max) {
       const v = (0.299 * img.data[i] + 0.587 * img.data[i + 1] + 0.114 * img.data[i + 2]) * a + 255 * (1 - a);
       const j = gy * w + Math.min(w - 1, Math.floor((x * w) / img.w));
       g[j] += v; n[j]++;
+      for (let c = 0; c < 3; c++) rgb[3 * j + c] += img.data[i + c] * a + 255 * (1 - a);
     }
   }
-  for (let i = 0; i < g.length; i++) g[i] /= n[i] || 1;
-  return { w, h, g };
+  for (let i = 0; i < g.length; i++) { g[i] /= n[i] || 1; for (let c = 0; c < 3; c++) rgb[3 * i + c] /= n[i] || 1; }
+  return { w, h, g, rgb };
 }
 
 // ---- Canny: 5x5 binomial blur, Sobel, non-maximum suppression, hysteresis ----
@@ -266,7 +267,7 @@ function fft(re, im, inverse = false) {
  *          coef is sorted: the constant term first, then by amplitude.
  */
 export function analyze(path, { outline = false, threshold, invert = false, detail = 800, spacing = 0.6, maxN = 65536, hi = 0.7 } = {}) {
-  const { w, h, g } = gray(loadImage(path), detail);
+  const { w, h, g, rgb } = gray(loadImage(path), detail);
   let chains;
   if (outline) {
     const th = threshold ?? otsu(g);
@@ -285,7 +286,15 @@ export function analyze(path, { outline = false, threshold, invert = false, deta
   const coef = [];
   for (let k = 0; k < N; k++) { const r = re[k] / N, i = im[k] / N; coef.push({ f: k <= N / 2 ? k : k - N, re: r, im: i, amp: Math.hypot(r, i) }); }
   coef.sort((a, b) => (a.f === 0 ? -1 : b.f === 0 ? 1 : b.amp - a.amp));
-  return { N, pen: R.pen, coef, w, h, box: [x0, y0, x1, y1], chains: chains.length, gap: R.L / N };
+  // Average colour around a point (working pixels), for colouring strokes.
+  const color = (px, py, r = 2) => {
+    const out = [0, 0, 0];
+    let n = 0;
+    for (let y = Math.max(0, Math.round(py) - r); y <= Math.min(h - 1, Math.round(py) + r); y++)
+      for (let x = Math.max(0, Math.round(px) - r); x <= Math.min(w - 1, Math.round(px) + r); x++) { for (let c = 0; c < 3; c++) out[c] += rgb[3 * (y * w + x) + c]; n++; }
+    return out.map(v => v / (n || 1));
+  };
+  return { N, pen: R.pen, coef, w, h, box: [x0, y0, x1, y1], chains: chains.length, gap: R.L / N, color };
 }
 
 // Scale + offset from image pixels to paper coordinates: fit the drawing's box
@@ -333,18 +342,20 @@ function simplify(p, tol) {
  */
 export function strokes(a, rb, place, tol = 0.25) {
   const out = [];
-  let cur = null;
+  let cur = null, src = [];
   const flush = end => {
     if (cur && cur.length >= 4) {
       const s = simplify(cur, tol).map(v => Math.round(v * 100) / 100);
-      for (let i = 0; i < s.length; i += 39998) out.push({ p: s.slice(Math.max(0, i - 2), i + 39998), end });
+      const rgb = src.reduce((acc, [x, y]) => { const c = a.color(x, y); return acc.map((v, i) => v + c[i] / src.length); }, [0, 0, 0]);
+      for (let i = 0; i < s.length; i += 39998) out.push({ p: s.slice(Math.max(0, i - 2), i + 39998), end, rgb });
     }
-    cur = null;
+    cur = null; src = [];
   };
   for (let k = 0; k < a.N; k++) {
     if (a.pen[k]) {
       if (!cur) { const j = (k - 1 + a.N) % a.N; cur = [...place.f(rb.xs[j], rb.ys[j])]; }
       cur.push(...place.f(rb.xs[k], rb.ys[k]));
+      if (k % 8 === 0) src.push([rb.xs[k], rb.ys[k]]);
     } else flush(k);
   }
   flush(a.N);
@@ -371,4 +382,52 @@ export function epicycleGhost(a, t, place, circles = 40) {
   }
   push(x, y);
   return pts;
+}
+
+// ---- colour via ghosts (see host --paint) ----
+// Peer colours of the app, in lane % 4 order.
+export const PEER_RGB = [[0x21, 0x7a, 0x3f], [0x8a, 0x4f, 0xc8], [0xc2, 0x35, 0x7e], [0x86, 0x60, 0x1f]];
+export const PEER_NAME = ['green', 'purple', 'pink', 'brown'];
+
+// Group strokes by nearest peer colour, chain each group nearest end first, then
+// cut the chain at its longest jumps into as many polylines as that colour has
+// lanes. The remaining joins are drawn too, which is why the long ones go first.
+export function paintGroups(st, { lanes = [3, 15], minLen = 8, maxPts = 39000 } = {}) {
+  const near = rgb => { let bi = 0, bd = Infinity; PEER_RGB.forEach((c, i) => { const d = c.reduce((a, v, j) => a + (v - rgb[j]) ** 2, 0); if (d < bd) { bd = d; bi = i; } }); return bi; };
+  const plen = p => { let L = 0; for (let i = 2; i < p.length; i += 2) L += Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]); return L; };
+  const out = [];
+  for (let hue = 0; hue < 4; hue++) {
+    let n = 0;
+    for (let l = lanes[0]; l <= lanes[1]; l++) if (l % 4 === hue) n++;
+    const left = st.filter(x => near(x.rgb) === hue && plen(x.p) >= minLen).map(x => x.p);
+    if (!left.length || !n) continue;
+    // start from the stroke nearest the top-left corner
+    left.sort((a, b) => a[0] + a[1] - (b[0] + b[1]));
+    const tour = [];
+    let cur = left[0].slice(0, 2);
+    while (left.length) {
+      let bi = 0, rev = false, bd = Infinity;
+      left.forEach((p, i) => {
+        const da = (p[0] - cur[0]) ** 2 + (p[1] - cur[1]) ** 2, db = (p[p.length - 2] - cur[0]) ** 2 + (p[p.length - 1] - cur[1]) ** 2;
+        if (da < bd) { bd = da; bi = i; rev = false; }
+        if (db < bd) { bd = db; bi = i; rev = true; }
+      });
+      let p = left.splice(bi, 1)[0];
+      if (rev) { const q = []; for (let i = p.length - 2; i >= 0; i -= 2) q.push(p[i], p[i + 1]); p = q; }
+      tour.push({ p, jump: tour.length ? Math.sqrt(bd) : 0 });
+      cur = p.slice(-2);
+    }
+    const cuts = new Set(tour.map((t, i) => [t.jump, i]).sort((a, b) => b[0] - a[0]).slice(0, n - 1).map(([, i]) => i));
+    let line = [];
+    const flush = () => {
+      if (line.length >= 4) {
+        if (line.length > maxPts * 2) console.error(`[tegaki] paint: a ${PEER_NAME[hue]} line was cut at ${maxPts} points`);
+        out.push({ color: PEER_NAME[hue], p: line.slice(0, maxPts * 2) });
+      }
+      line = [];
+    };
+    tour.forEach((t, i) => { if (cuts.has(i)) flush(); line.push(...t.p); });
+    flush();
+  }
+  return out;
 }

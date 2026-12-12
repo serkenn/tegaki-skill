@@ -21,7 +21,8 @@ import { RTCPeerConnection } from 'node-datachannel/polyfill';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { handwrite } from './hand.mjs';
-import { analyze, placement, rebuild, strokes, epicycleGhost } from './fourier.mjs';
+import { analyze, placement, rebuild, strokes, epicycleGhost, paintGroups } from './fourier.mjs';
+import { watchFile } from 'node:fs';
 
 const ORIGIN = process.env.TEGAKI_ORIGIN || 'https://tegaki.kaitoranma.com';
 const ICE = { iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }] };
@@ -231,10 +232,11 @@ async function handStrokes() {
   if (r.missing.length) log(`no stroke data for: ${[...new Set(r.missing)].join('')} (left blank)`);
   return r.strokes;
 }
-function previewSvg(strokes, w) {
+const CSS = { green: '#217A3F', purple: '#8A4FC8', pink: '#C2357E', brown: '#86601F' };
+function previewSvg(strokes, w, colors) {
   const all = strokes.flat(), xs = all.filter((_, i) => i % 2 === 0), ys = all.filter((_, i) => i % 2);
   const x0 = Math.min(...xs) - 20, y0 = Math.min(...ys) - 20, x1 = Math.max(...xs) + 20, y1 = Math.max(...ys) + 20;
-  const paths = strokes.map(p => `<polyline points="${p.join(' ')}"/>`).join('\n');
+  const paths = strokes.map((p, i) => `<polyline points="${p.join(' ')}"${colors ? ` stroke="${CSS[colors[i]]}"` : ''}/>`).join('\n');
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${x0} ${y0} ${x1 - x0} ${y1 - y0}" width="${Math.round(x1 - x0)}" height="${Math.round(y1 - y0)}"><rect x="${x0}" y="${y0}" width="100%" height="100%" fill="#FEFEFC"/><g fill="none" stroke="#172A55" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round">\n${paths}\n</g></svg>`;
 }
 
@@ -254,18 +256,35 @@ async function host(tier) {
   // Colour trick: guests draw a peer's ghost in PEERS[lane % 4]. Listing lanes nobody
   // holds in the roster and sending ghosts "by" them shows lines in those colours.
   // Ghosts are never saved, and each lane shows one polyline.
-  const HUE = { green: 0, purple: 1, pink: 2, brown: 3 }, paints = new Map(); // lane -> ghost
-  if (flags.paint) {
-    const free = [...Array(LANES - 1).keys()].map(i => LANES - 1 - i); // 15..1
+  const HUE = { green: 0, purple: 1, pink: 2, brown: 3 };
+  let paints = new Map(); // lane -> ghost
+  const lowLane = num('paint-from', 3); // lanes below this stay free for real guests
+  const loadPaints = () => {
+    const next = new Map(), free = [];
+    for (let l = LANES - 1; l >= lowLane; l--) free.push(l);
     for (const g of JSON.parse(readFileSync(flags.paint, 'utf8'))) {
       const hue = typeof g.color === 'number' ? g.color % 4 : HUE[g.color];
-      if (hue === undefined) die(`paint: unknown color ${g.color} (green|purple|pink|brown|0-3)`);
+      if (hue === undefined) { log(`paint: unknown color ${g.color} (green|purple|pink|brown|0-3)`); continue; }
       const i = free.findIndex(l => l % 4 === hue);
-      if (i < 0) die(`paint: no lane left for ${g.color}`);
+      if (i < 0) { log(`paint: no lane left for ${g.color}, skipped`); continue; }
       const [lane] = free.splice(i, 1);
-      paints.set(lane, { t: 'g', k: g.k ?? 0, w: g.w ?? tier, p: g.p, by: lane });
+      next.set(lane, { t: 'g', k: g.k ?? 0, w: g.w ?? tier, p: g.p, by: lane });
     }
+    return next;
+  };
+  if (flags.paint) {
+    paints = loadPaints();
     log(`paint: ${paints.size} coloured line(s) on lanes ${[...paints.keys()].join(',')}`);
+    // Edit the file to change what is shown; guests get the new lines without rejoining.
+    watchFile(flags.paint, { interval: 1000 }, () => {
+      let next;
+      try { next = loadPaints(); } catch (e) { return log('paint: reload failed:', e.message); }
+      for (const lane of paints.keys()) if (!next.has(lane)) cast({ t: 'g', by: lane });
+      paints = next;
+      roster();
+      for (const g of paints.values()) cast(g);
+      log(`paint: reloaded, ${paints.size} line(s)`);
+    });
   }
   const roster = () => cast({ t: 'r', who: [[0], ...[...peers.keys(), ...paints.keys()].sort((a, b) => a - b).map(l => [l])] });
   const view = () => { const b = bbox(live.values()); return b ? [b.x0 - 40, b.y0 - 40, b.x1 + 40, b.y1 + 40] : [-480, -360, 480, 360]; };
@@ -401,6 +420,14 @@ async function fourierTrace({ a, place, st, rb }, tier, del) {
 async function main() {
   const tier = flags.tier !== undefined ? +flags.tier : 0;
   if (cmd === 'fourier' && !rest[0]) die('fourier: give an image path');
+  if (cmd === 'fourier' && flags['paint-out']) {
+    // Coloured version for `host --paint`: strokes grouped into ghost polylines per colour.
+    const g = paintGroups(fourierSetup(null).st, { lanes: [num('paint-from', 3), LANES - 1], minLen: num('min-len', 8) });
+    writeFileSync(flags['paint-out'], JSON.stringify(g));
+    log(`wrote ${g.length} coloured line(s) to ${flags['paint-out']}: ${g.map(x => x.color).join(' ')}`);
+    if (flags.preview) writeFileSync(flags.preview, previewSvg(g.map(x => x.p), widthOf(tier), g.map(x => x.color)));
+    process.exit(0);
+  }
   if (cmd === 'fourier' && flags.preview) {
     writeFileSync(flags.preview, previewSvg(fourierSetup(null).st.map(x => x.p), widthOf(tier)));
     log(`wrote preview ${flags.preview} (nothing sent)`);
