@@ -5,7 +5,7 @@
 //
 //   node tegaki.mjs <room-url|id> dump [out.json]
 //   node tegaki.mjs <room-url|id> text "文字列" [--x N] [--y N] [--tier T]
-//   node tegaki.mjs <room-url|id> hand "文字列" [--x N] [--y N] [--size 56] [--tier 0] [--seed N] [--brush] [--vertical] [--wobble 1] [--replace id,id|all] [--preview out.svg]
+//   node tegaki.mjs <room-url|id> hand "文字列" [--x N] [--y N] [--size 56] [--tier 0] [--seed N] [--brush] [--vertical [--column N] [--bottom 行,行]] [--wobble 1] [--file text.txt] [--replace id,id|all] [--preview out.svg]
 //   node tegaki.mjs <room-url|id> fourier image.png [--terms N] [--outline [--threshold 0-255] [--invert]] [--width W --x N --y N]
 //                   [--n 65536] [--spacing 0.6] [--animate trace|grow] [--duration 10] [--circles 40] [--frames 24] [--replace ids|all] [--preview out.svg]
 //   node tegaki.mjs <room-url|id> add elements.json
@@ -222,10 +222,11 @@ function placeBelow() {
 
 // ---- commands ----
 async function handStrokes() {
-  const s = rest.join(' ').replace(/\\n/g, '\n');
+  const s = flags.file ? readFileSync(flags.file, 'utf8').replace(/\r/g, '').replace(/\n+$/, '') : rest.join(' ').replace(/\\n/g, '\n');
   if (!s) die('hand: nothing to write');
   const size = flags.size !== undefined ? +flags.size : 56;
-  const r = await handwrite(s, { x: flags.x !== undefined ? +flags.x : 0, y: flags.y !== undefined ? +flags.y : 0, size, seed: flags.seed !== undefined ? +flags.seed : 1, brush: 'brush' in flags, vertical: 'vertical' in flags, pen: widthOf(flags.tier !== undefined ? +flags.tier : 0), wobble: flags.wobble !== undefined ? +flags.wobble : 1 });
+  const r = await handwrite(s, { x: flags.x !== undefined ? +flags.x : 0, y: flags.y !== undefined ? +flags.y : 0, size, seed: flags.seed !== undefined ? +flags.seed : 1, brush: 'brush' in flags, vertical: 'vertical' in flags, pen: widthOf(flags.tier !== undefined ? +flags.tier : 0), wobble: flags.wobble !== undefined ? +flags.wobble : 1,
+    column: flags.column !== undefined ? +flags.column : 0, bottom: flags.bottom ? String(flags.bottom).split(',') : [] });
   if (r.missing.length) log(`no stroke data for: ${[...new Set(r.missing)].join('')} (left blank)`);
   return r.strokes;
 }

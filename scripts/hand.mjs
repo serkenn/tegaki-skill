@@ -10,7 +10,15 @@ const CACHE = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'teg
 const SRC = 'https://raw.githubusercontent.com/KanjiVG/kanjivg/master/kanji';
 const BOX = 109; // KanjiVG viewBox
 
+// Glyphs KanjiVG lacks, as KanjiVG-style paths in its 109x109 box.
+const FALLBACK = {
+  '〇': 'M54.5,16C75.5,16 92.5,33 92.5,54.5C92.5,76 75.5,93 54.5,93C33.5,93 16.5,76 16.5,54.5C16.5,33 33.5,16 54.5,16',
+  '（': 'M72,12C52,30 52,79 72,97',
+  '）': 'M37,12C57,30 57,79 37,97',
+};
+
 async function glyph(c) {
+  if (FALLBACK[c]) return `<path d="${FALLBACK[c]}"/>`;
   const file = join(CACHE, `${c.codePointAt(0).toString(16).padStart(5, '0')}.svg`);
   if (existsSync(file)) return readFileSync(file, 'utf8');
   const r = await fetch(`${SRC}/${file.slice(-9)}`);
@@ -73,6 +81,28 @@ function rng(seed) {
 }
 
 const narrow = c => /[\u0000-ÿ｡-ﾟ]/.test(c);
+// Vertical writing: these turn 90° clockwise, and 、。 sit at the top right.
+const turn = c => /[ー（）「」『』〜～…‥―‐\-]/.test(c);
+const corner = c => /[、。，．]/.test(c);
+const hang = c => /[、。，．）」』！？]/.test(c); // never start a column with these
+
+// Split each line into columns of at most `n` characters (vertical only).
+function wrap(lines, n) {
+  if (!n) return lines;
+  const out = [];
+  for (const l of lines) {
+    const cs = [...l];
+    if (!cs.length) { out.push(''); continue; }
+    let col = [];
+    for (const c of cs) {
+      if (col.length >= n && !hang(c)) { out.push(col.join('')); col = []; }
+      col.push(c);
+    }
+    out.push(col.join(''));
+  }
+  return out;
+}
+
 const small = c => /[ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ]/.test(c);
 
 // Brush width along a stroke (s: 0..1 of its length), by KanjiVG stroke type.
@@ -119,27 +149,35 @@ function brushStroke(pts, type, maxW, pen) {
  *       line (line pitch in glyph sizes), seed, wobble, brush (calligraphy), vertical (縦書き, right to left), pen (pen width in world units)
  * @returns {Promise<{strokes: number[][], missing: string[]}>} flat [x0,y0,x1,y1,...] per stroke
  */
-export async function handwrite(text, { x = 0, y = 0, size = 56, line = 1.45, seed = 1, wobble = 1, brush = false, vertical = false, pen = 2.5 } = {}) {
+export async function handwrite(text, { x = 0, y = 0, size = 56, line = 1.45, seed = 1, wobble = 1, brush = false, vertical = false, pen = 2.5, column = 0, bottom = [] } = {}) {
   const R = rng(seed), J = (a) => (R() * 2 - 1) * a * wobble;
   const strokes = [], missing = [];
-  const lines = text.split('\n');
+  const lines = vertical ? wrap(text.split('\n'), column) : text.split('\n');
   const step = brush ? 0.9 : 1.5;
+  // Vertical: columns run right to left; an empty line is half a column of space.
+  const pitch = size * line, span = lines.reduce((a, l) => a + (vertical && !l ? 0.5 : 1), 0);
+  let colX = x + (span - 1) * pitch;
+  const vlen = l => [...l].reduce((a, c) => a + (c === ' ' ? 0.6 * 0.8 : narrow(c) && !turn(c) ? 0.8 : 1.02), 0) * size;
+  const colH = vertical ? Math.max(column * 1.02 * size, ...lines.map(vlen)) : 0;
   for (let li = 0; li < lines.length; li++) {
+    if (vertical && !lines[li]) { colX -= pitch / 2; continue; }
     // horizontal: lines go down; vertical: columns go from right to left
     let adv = J(size * 0.08), drift = J(size * 0.05);
-    const colX = x + (lines.length - 1 - li) * size * line;
+    if (vertical && bottom.includes(lines[li].trim())) adv = colH - vlen(lines[li]); // e.g. 敬具 and the signature
+    if (vertical && li) colX -= pitch;
     for (const c of lines[li]) {
       const w = (narrow(c) && !vertical ? 0.62 : 1) * size;
       if (c === ' ' || c === '　') { adv += (c === ' ' ? 0.6 : 1) * size * (vertical ? 0.8 : 1); continue; }
       const svg = await glyph(c);
       if (!svg) { missing.push(c); adv += w; continue; }
       drift += J(size * 0.02);
-      const k = size / BOX * (1 + J(0.05)), rot = J(brush ? 0.03 : 0.05), cos = Math.cos(rot), sin = Math.sin(rot);
+      const k = size / BOX * (1 + J(0.05)), rot = J(brush ? 0.03 : 0.05) + (vertical && turn(c) ? Math.PI / 2 : 0), cos = Math.cos(rot), sin = Math.sin(rot);
       let gx, gy;
       if (vertical) {
         gx = colX + drift + J(size * 0.03);
         gy = y + adv;
-        if (small(c)) { gx += size * 0.2; gy -= size * 0.25; }
+        if (small(c)) { gx += size * 0.14; gy -= size * 0.12; }
+        if (corner(c)) { gx += size * 0.6; gy -= size * 0.6; }
       } else {
         gx = x + adv + (narrow(c) ? -size * 0.19 : 0) + J(size * 0.03);
         gy = y + li * size * line + drift;
@@ -157,7 +195,7 @@ export async function handwrite(text, { x = 0, y = 0, size = 56, line = 1.45, se
         const flat = brush ? brushStroke(resample(p, step), type, size * 0.1 * (1 + J(0.08)), pen) : p.flat();
         if (flat && flat.length >= 4) strokes.push(flat.map(n => Math.round(n * 100) / 100));
       }
-      adv += (vertical ? (narrow(c) ? 0.8 : 1.02) * size : w) * (1 + J(0.04));
+      adv += (vertical ? (narrow(c) && !turn(c) ? 0.8 : 1.02) * size : w) * (1 + J(0.04));
     }
   }
   return { strokes, missing };
