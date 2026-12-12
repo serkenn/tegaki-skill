@@ -60,7 +60,8 @@ function decoder(got) {
 async function ask(body) {
   const r = await fetch(`${ORIGIN}/api/room/${roomId}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    // The API answers 404 unless the request carries the site's Origin.
+    headers: { 'content-type': 'application/json', origin: ORIGIN, referer: `${ORIGIN}/` },
     body: JSON.stringify(body),
   });
   if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status} for ${body.a}`), { status: r.status });
@@ -127,10 +128,19 @@ async function connect() {
   const n = token();
   await pc.setLocalDescription(await pc.createOffer());
   await gathered(pc);
-  try {
-    await ask({ a: 'offer', n, sdp: pc.localDescription.sdp });
-  } catch (e) {
-    die(e.status === 404 ? 'room not open: the host must have 共同編集 open, and the id changes every time it is started (get a fresh link via リンクをコピー)' : e.message);
+  // The server drops the room while the host tab is hidden (the host stops
+  // polling), so keep retrying the offer until it is visible again.
+  const waitMs = (flags.wait !== undefined ? +flags.wait : 120) * 1000, t0 = Date.now();
+  for (let said = false; ;) {
+    try {
+      await ask({ a: 'offer', n, sdp: pc.localDescription.sdp });
+      break;
+    } catch (e) {
+      if (e.status !== 404) die(e.message);
+      if (Date.now() - t0 > waitMs) die('room not open: keep the host tab with 共同編集 visible; the id also changes every time it is started (get a fresh link via リンクをコピー)');
+      if (!said) { log('room not open yet; waiting for the host tab to be visible ...'); said = true; }
+      await sleep(2000);
+    }
   }
   for (let i = 0; i < TRIES; i++) {
     await sleep(POLL_MS);
