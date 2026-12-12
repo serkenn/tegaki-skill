@@ -6,7 +6,9 @@
   "license": "MIT",
   "type": "module",
   "dependencies": {
-    "node-datachannel": "^0.33.7"
+    "jpeg-js": "^0.4.4",
+    "node-datachannel": "^0.33.7",
+    "pngjs": "^7.0.0"
   },
   "bin": {
     "tegaki": "scripts/tegaki.mjs"

@@ -43,6 +43,22 @@ node "$SKILL/scripts/tegaki.mjs" <room> del <id> [<id> ...]    # 要素を削除
    置く位置は `dump` の `view`（ホストの画面に見えている範囲）の中に収まるように選ぶ。
 3. もう一度 `dump` して、追加された id を確かめる。間違えたら `del <id>` で消す。
 
+## 画像をフーリエ級数で描く（`fourier`）
+
+```sh
+node "$SKILL/scripts/tegaki.mjs" <room> fourier image.png [--terms 60] [--single] [--width 600] [--x N] [--y N]
+     [--threshold 0-255] [--invert] [--paths 40] [--animate grow|trace] [--fps 8] [--frames N] [--circles 40]
+     [--replace ids|all] [--preview out.svg]
+```
+
+- 画像（PNG/JPEG。それ以外は macOS の `sips` で変換）を二値化（既定は大津の方法。少ない側を「線」とみなす）し、
+  marching squares で輪郭を取り、輪郭ごとに低い周波数 ±`--terms` 項のフーリエ級数で描き直す。`--paths` は使う輪郭の数（長い順）。
+- `--single` は全輪郭を最近傍順につないだ 1 本の道を近似する（一筆書き）。シルエットやロゴ向き。文字の多い画像は崩れる。
+- `--animate grow` は項数を 1 から増やしていくフレーム、`--animate trace` は回転する円（エピサイクル）が線をなぞるフレーム（`--single` が必要）。
+  1 フレーム = 前のフレームの削除と追加を 1 回の操作で送る。最後に完成形の線だけが残る。
+- `--width` は描く幅（紙の座標）。`--x`/`--y` は左上。省くと原点中心。
+- まず `--preview out.svg` で見た目を確かめてから送る。
+
 ## 自分がホストになる（`host`）
 
 ブラウザのタブを前面に出し続けてもらうのが難しいとき、または新しい紙に書いて見せたいときは、このプロセスが部屋を開く。

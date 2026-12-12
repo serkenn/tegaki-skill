@@ -41,6 +41,14 @@ node scripts/tegaki.mjs "$R" add elements.json
 node scripts/tegaki.mjs "$R" del <id>
 ```
 
+### 画像をフーリエ級数で描く
+
+```sh
+node scripts/tegaki.mjs "$R" fourier logo.png --terms 60                         # 輪郭ごとに近似
+node scripts/tegaki.mjs "$R" fourier logo.png --single --terms 30 --animate trace # 円が一筆書きで描く
+node scripts/tegaki.mjs "$R" fourier logo.png --animate grow --frames 24          # 項数を増やしながら描く
+```
+
 ### 自分で部屋を開く
 
 ```sh
