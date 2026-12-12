@@ -5,6 +5,7 @@
 //
 //   node tegaki.mjs <room-url|id> dump [out.json]
 //   node tegaki.mjs <room-url|id> text "文字列" [--x N] [--y N] [--tier T]
+//   node tegaki.mjs <room-url|id> hand "文字列" [--x N] [--y N] [--size 56] [--tier 0] [--seed N] [--replace id,id] [--preview out.svg]
 //   node tegaki.mjs <room-url|id> add elements.json
 //   node tegaki.mjs <room-url|id> del <id> [<id> ...]
 //
@@ -13,6 +14,7 @@
 import { RTCPeerConnection } from 'node-datachannel/polyfill';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { handwrite } from './hand.mjs';
 
 const ORIGIN = process.env.TEGAKI_ORIGIN || 'https://tegaki.kaitoranma.com';
 const ICE = { iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }] };
@@ -183,7 +185,28 @@ function placeBelow() {
 }
 
 // ---- commands ----
+async function handStrokes() {
+  const s = rest.join(' ').replace(/\\n/g, '\n');
+  if (!s) die('hand: nothing to write');
+  const size = flags.size !== undefined ? +flags.size : 56;
+  const r = await handwrite(s, { x: flags.x !== undefined ? +flags.x : 0, y: flags.y !== undefined ? +flags.y : 0, size, seed: flags.seed !== undefined ? +flags.seed : 1 });
+  if (r.missing.length) log(`no stroke data for: ${[...new Set(r.missing)].join('')} (left blank)`);
+  return r.strokes;
+}
+function previewSvg(strokes, w) {
+  const all = strokes.flat(), xs = all.filter((_, i) => i % 2 === 0), ys = all.filter((_, i) => i % 2);
+  const x0 = Math.min(...xs) - 20, y0 = Math.min(...ys) - 20, x1 = Math.max(...xs) + 20, y1 = Math.max(...ys) + 20;
+  const paths = strokes.map(p => `<polyline points="${p.join(' ')}"/>`).join('\n');
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${x0} ${y0} ${x1 - x0} ${y1 - y0}" width="${Math.round(x1 - x0)}" height="${Math.round(y1 - y0)}"><rect x="${x0}" y="${y0}" width="100%" height="100%" fill="#FEFEFC"/><g fill="none" stroke="#172A55" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round">\n${paths}\n</g></svg>`;
+}
+
 async function main() {
+  const tier = flags.tier !== undefined ? +flags.tier : 0;
+  if (cmd === 'hand' && flags.preview) {
+    writeFileSync(flags.preview, previewSvg(await handStrokes(), widthOf(tier)));
+    log(`wrote preview ${flags.preview} (nothing sent)`);
+    process.exit(0);
+  }
   log(`joining room ${roomId} ...`);
   await connect();
   log(`joined as lane ${lane}; ${els.length} elements`);
@@ -203,6 +226,12 @@ async function main() {
     const el = textEl(t, flags.x !== undefined ? +flags.x : dx, flags.y !== undefined ? +flags.y : dy, s);
     await op([el]);
     console.log(`added text #${el.id}`);
+  } else if (cmd === 'hand') {
+    const strokes = await handStrokes();
+    const replace = flags.replace ? String(flags.replace).split(',').map(Number) : [];
+    const add = strokes.map(p => ({ id: newId(), k: 0, t: tier, p }));
+    for (let i = 0; i < add.length; i += 2000) await op(add.slice(i, i + 2000), i ? [] : replace);
+    console.log(`added ${add.length} strokes${replace.length ? `, removed ${replace.join(' ')}` : ''}`);
   } else if (cmd === 'add') {
     const list = JSON.parse(readFileSync(rest[0], 'utf8'));
     const add = (Array.isArray(list) ? list : [list]).map(e => ({ ...e, id: newId() }));

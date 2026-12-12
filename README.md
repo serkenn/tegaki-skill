@@ -36,6 +36,7 @@ R='https://tegaki.kaitoranma.com/#r=<24桁のID>'
 node scripts/tegaki.mjs "$R" dump room.json
 node scripts/tegaki.mjs "$R" text "手書き 手書き 手書きの家訓\n十秒以内に習得する義務"
 node scripts/tegaki.mjs "$R" text "見出し" --x 0 --y -200 --tier -1
+node scripts/tegaki.mjs "$R" hand "手書きの線で書く" --x -400 --y -100 --size 56
 node scripts/tegaki.mjs "$R" add elements.json
 node scripts/tegaki.mjs "$R" del <id>
 ```
@@ -45,3 +46,5 @@ node scripts/tegaki.mjs "$R" del <id>
 ## License
 
 MIT
+
+`hand` コマンドは実行時に [KanjiVG](https://kanjivg.tagaini.net/)（© Ulrich Apel, [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)）の筆順データを取得して `~/.cache/tegaki-kanjivg` に保存し、手書きの線を作ります。KanjiVG のデータはこのリポジトリに含まれていません。
