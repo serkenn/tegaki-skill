@@ -8,8 +8,12 @@
 //   node tegaki.mjs <room-url|id> hand "文字列" [--x N] [--y N] [--size 56] [--tier 0] [--seed N] [--brush] [--vertical] [--wobble 1] [--replace id,id|all] [--preview out.svg]
 //   node tegaki.mjs <room-url|id> add elements.json
 //   node tegaki.mjs <room-url|id> del <id> [<id> ...]
+//   node tegaki.mjs host [--room id] [--load els.json] [--save out.json] [hand options] ["text to write"]
 //
-// The room only exists while the host has it open in their browser.
+// A room only exists while its host is running. Normally the host is the
+// browser tab that pressed 共同編集を開始 (and it stops answering while the tab is
+// hidden). With `host`, this process opens the room itself and keeps the drawing
+// in memory; browsers join as guests via the printed link.
 
 import { RTCPeerConnection } from 'node-datachannel/polyfill';
 import { randomBytes } from 'node:crypto';
@@ -37,10 +41,12 @@ for (let i = 0; i < argv.length; i++) {
   if (argv[i].startsWith('--')) flags[argv[i].slice(2)] = BOOL.has(argv[i].slice(2)) ? true : argv[++i];
   else pos.push(argv[i]);
 }
-const [roomArg, cmd = 'dump', ...rest] = pos;
-if (!roomArg) die('usage: node tegaki.mjs <room-url|id> dump|text|add|del ...');
+const hosting = pos[0] === 'host';
+const [roomArg, cmd = 'dump', ...rest] = hosting ? [flags.room || token(), ...pos] : pos;
+if (!roomArg) die('usage: node tegaki.mjs <room-url|id> dump|text|hand|add|del ...  |  node tegaki.mjs host ...');
 const roomId = (/([0-9a-f]{24})/.exec(roomArg) || [])[1];
 if (!roomId) die(`room id not found in: ${roomArg}`);
+const link = `${ORIGIN}/#r=${roomId}`;
 
 // ---- wire format (mirrors app.js encode/decoder) ----
 function encode(m) {
@@ -86,16 +92,35 @@ function newId() {
   return (last = v);
 }
 
-// ---- session ----
-const pc = new RTCPeerConnection(ICE);
-const dc = pc.createDataChannel('t');
-const feed = decoder(onMsg);
+// One datachannel with the app's chunking and flow control.
+function wire(dc, on) {
+  const q = [];
+  let shut = false;
+  const pump = () => { while (q.length && dc.readyState === 'open' && dc.bufferedAmount < 1e6) dc.send(q.shift()); };
+  const me = {
+    send(m) { if (shut) return; q.push(...encode(m)); pump(); },
+    close() { if (shut) return; shut = true; try { dc.close(); } catch {} on.close?.(me); },
+  };
+  const feed = decoder(m => on.msg(me, m));
+  dc.bufferedAmountLowThreshold = 2e5;
+  dc.onbufferedamountlow = pump;
+  let opened = false;
+  const open = () => { if (opened) return; opened = true; pump(); on.open?.(me); };
+  dc.onopen = open;
+  dc.onclose = me.close;
+  dc.onmessage = e => shut || feed(typeof e.data === 'string' ? e.data : Buffer.from(e.data).toString());
+  if (dc.readyState === 'open') setTimeout(open);
+  return me;
+}
+
+// ---- guest session ----
+let pc = null, dc = null, link0 = null;
 let els = [], hello = null, nextOp = 0;
 const pending = new Map();
 let resolveHello;
 const helloP = new Promise(r => (resolveHello = r));
 
-function send(m) { for (const p of encode(m)) dc.send(p); }
+function send(m) { link0.send(m); }
 function onMsg(m) {
   if (m.t === 'i') {
     lane = m.lane;
@@ -114,8 +139,6 @@ function onMsg(m) {
     process.exit(2);
   }
 }
-dc.onmessage = e => feed(typeof e.data === 'string' ? e.data : Buffer.from(e.data).toString());
-dc.onclose = () => { if (!quitting) die('channel closed'); };
 let quitting = false;
 
 function op(add, del = []) {
@@ -128,6 +151,9 @@ function op(add, del = []) {
 }
 
 async function connect() {
+  pc = new RTCPeerConnection(ICE);
+  dc = pc.createDataChannel('t');
+  link0 = wire(dc, { msg: (_, m) => onMsg(m), close: () => { if (!quitting) die('channel closed'); } });
   const n = token();
   await pc.setLocalDescription(await pc.createOffer());
   await gathered(pc);
@@ -150,7 +176,7 @@ async function connect() {
     const r = await ask({ a: 'poll', n }).catch(() => ({}));
     if (r.sdp) {
       await pc.setRemoteDescription({ type: 'answer', sdp: r.sdp });
-      const opened = new Promise(ok => (dc.readyState === 'open' ? ok() : (dc.onopen = ok)));
+      const opened = new Promise(ok => { const t = setInterval(() => dc.readyState === 'open' && (clearInterval(t), ok()), 50); });
       await Promise.race([opened, sleep(30000).then(() => die('datachannel did not open'))]);
       await Promise.race([helloP, sleep(15000).then(() => die('no initial state from host'))]);
       return;
@@ -201,8 +227,112 @@ function previewSvg(strokes, w) {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${x0} ${y0} ${x1 - x0} ${y1 - y0}" width="${Math.round(x1 - x0)}" height="${Math.round(y1 - y0)}"><rect x="${x0}" y="${y0}" width="100%" height="100%" fill="#FEFEFC"/><g fill="none" stroke="#172A55" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round">\n${paths}\n</g></svg>`;
 }
 
+// ---- host mode (cf. app.js hostRoom/hostOpen/hostMsg) ----
+const validEl = e => e && Array.isArray(e.p) && e.p.length >= 4 && e.p.length <= 40000 && e.p.length % 2 === 0 && e.p.every(Number.isFinite)
+  && Number.isInteger(e.k) && e.k >= 0 && e.k <= 6 && Number.isInteger(e.t) && e.t <= 64 && e.t >= -1000 && Number.isSafeInteger(e.id) && e.id > 0
+  && (e.k < 4 || (e.p.length === 4 && (e.k === 5 ? Number.isFinite(e.h) : typeof e.s === 'string')));
+const packEl = e => { const o = { id: e.id, k: e.k, t: e.t, p: e.p }; if (e.s !== undefined) o.s = e.s; if (e.h !== undefined) o.h = e.h; return o; };
+
+async function host(tier) {
+  lane = 0;
+  const key = token(), live = new Map(), pics = new Map(), peers = new Map();
+  if (flags.load) for (const e of JSON.parse(readFileSync(flags.load, 'utf8'))) { const el = packEl({ ...e, id: newId() }); if (validEl(el)) live.set(el.id, el); }
+  if (rest.length) for (const p of await handStrokes()) { const el = { id: newId(), k: 0, t: tier, p }; live.set(el.id, el); }
+  const top = () => Math.max(last, ...live.keys());
+  const cast = (m, but) => { for (const p of peers.values()) if (p !== but) p.l.send(m); };
+  const roster = () => cast({ t: 'r', who: [[0], ...[...peers.keys()].map(l => [l])] });
+  const view = () => { const b = bbox(live.values()); return b ? [b.x0 - 40, b.y0 - 40, b.x1 + 40, b.y1 + 40] : [-480, -360, 480, 360]; };
+  const on = {
+    open(l) {
+      let n = 1;
+      while (peers.has(n)) n++;
+      if (n >= LANES) return l.close();
+      const p = (l.p = { l, lane: n });
+      peers.set(n, p);
+      l.send({ t: 'i', lane: n, top: top(), els: [...live.values()], b: view() });
+      for (const [h, v] of pics) l.send({ t: 'm', h, ...v });
+      roster();
+      log(`guest joined (lane ${n}, ${peers.size} guest(s))`);
+    },
+    msg(l, m) {
+      const p = l.p;
+      if (!p || peers.get(p.lane) !== p) return;
+      if (m.t === 'o') {
+        const add = Array.isArray(m.a) ? m.a.map(packEl) : [], del = Array.isArray(m.d) ? m.d : [];
+        const ok = add.length + del.length > 0 && add.length <= 2000
+          && add.every(e => validEl(e) && e.id % LANES === p.lane && !live.has(e.id))
+          && new Set(add.map(e => e.id)).size === add.length && del.every(id => live.has(id));
+        if (!ok) return l.send({ t: 'n', i: m.i, live: del.filter(id => live.has(id)) });
+        for (const id of del) live.delete(id);
+        for (const e of add) { live.set(e.id, e); last = Math.max(last, e.id); }
+        l.send({ t: 'k', i: m.i });
+        cast({ t: 'o', a: add, d: del }, p);
+        log(`lane ${p.lane}: +${add.length} -${del.length} (${live.size} live)`);
+      } else if (m.t === 'm') {
+        if (m.h % LANES !== p.lane || typeof m.data !== 'string') return;
+        pics.set(m.h, { type: m.type, data: m.data });
+        cast({ t: 'm', h: m.h, type: m.type, data: m.data }, p);
+      } else if (m.t === 'g' || m.t === 'c') {
+        cast({ ...m, by: p.lane }, p);
+      }
+    },
+    close(l) {
+      if (!l.p || peers.get(l.p.lane) !== l.p) return;
+      peers.delete(l.p.lane);
+      roster();
+      log(`guest left (lane ${l.p.lane})`);
+    },
+  };
+  try {
+    await ask({ a: 'open', key });
+  } catch (e) {
+    die(e.status === 409 ? `room ${roomId} is already held by another host` : e.message);
+  }
+  const seen = new Set(); // an offer stays listed until answered, and answering takes ~3 s
+  const admit = async ({ n, sdp }) => {
+    if (seen.has(n)) return;
+    seen.add(n);
+    const c = new RTCPeerConnection(ICE);
+    try {
+      c.ondatachannel = e => {
+        const l = wire(e.channel, on);
+        c.onconnectionstatechange = () => ['failed', 'closed', 'disconnected'].includes(c.connectionState) && l.close();
+      };
+      await c.setRemoteDescription({ type: 'offer', sdp });
+      await c.setLocalDescription(await c.createAnswer());
+      await gathered(c);
+      await ask({ a: 'answer', key, n, sdp: c.localDescription.sdp });
+    } catch (e) {
+      log('admit failed:', e.message);
+      c.close();
+    }
+  };
+  let timer = 0, stopping = false;
+  // Unlike app.js this never pauses, so the room stays reachable.
+  const poll = async () => {
+    try { (await ask({ a: 'offers', key })).forEach(admit); } catch (e) { if (e.status === 404) await ask({ a: 'open', key }).catch(() => {}); }
+    if (!stopping) timer = setTimeout(poll, 2500);
+  };
+  poll();
+  log(`hosting ${live.size} elements; Ctrl+C to end${flags.save ? ` (saves to ${flags.save})` : ''}`);
+  console.log(link);
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    clearTimeout(timer);
+    if (flags.save) { writeFileSync(flags.save, JSON.stringify([...live.values()], null, 1)); log(`saved ${live.size} elements to ${flags.save}`); }
+    cast({ t: 'e' });
+    await ask({ a: 'close', key }).catch(() => {});
+    await sleep(500);
+    process.exit(0);
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+}
+
 async function main() {
   const tier = flags.tier !== undefined ? +flags.tier : 0;
+  if (hosting) return host(tier);
   if (cmd === 'hand' && flags.preview) {
     writeFileSync(flags.preview, previewSvg(await handStrokes(), widthOf(tier)));
     log(`wrote preview ${flags.preview} (nothing sent)`);
@@ -247,7 +377,7 @@ async function main() {
   }
   quitting = true;
   await sleep(300);
-  try { dc.close(); pc.close(); } catch {}
+  try { link0.close(); pc.close(); } catch {}
   process.exit(0);
 }
 main().catch(e => die(e.stack || e.message));

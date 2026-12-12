@@ -41,6 +41,15 @@ node scripts/tegaki.mjs "$R" add elements.json
 node scripts/tegaki.mjs "$R" del <id>
 ```
 
+### 自分で部屋を開く
+
+```sh
+node scripts/tegaki.mjs host --save drawing.json --brush --vertical "書く文字"
+# → 参加用リンクが出るので、ブラウザで開く。Ctrl+C で終了・保存
+```
+
+ブラウザの「共同編集」はタブが裏に回るとホストがポーリングを止めて部屋が消えますが、`host` はポーリングを止めません。
+
 要素の形式は [SKILL.md](SKILL.md) を参照してください。
 
 ## License
