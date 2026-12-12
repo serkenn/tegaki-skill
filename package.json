@@ -1,0 +1,14 @@
+{
+  "name": "tegaki-skill",
+  "version": "1.0.0",
+  "description": "Claude skill / CLI to read and write tegaki.kaitoranma.com rooms from the terminal",
+  "scripts": {},
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "node-datachannel": "^0.33.7"
+  },
+  "bin": {
+    "tegaki": "scripts/tegaki.mjs"
+  }
+}

@@ -1,0 +1,47 @@
+# tegaki-skill
+
+[てがき](https://tegaki.kaitoranma.com/) の共同編集ルームに、ブラウザを使わずターミナルから参加して読み書きするための CLI と Claude スキルです。
+
+## 仕組み
+
+てがきの共同編集は WebRTC の P2P です。`/api/room/{id}` は接続の仲介だけをし、図のデータはホストのブラウザにあります。
+`scripts/tegaki.mjs` は [node-datachannel](https://github.com/murat-dogan/node-datachannel) でゲストとして参加し、ブラウザ版と同じメッセージを送ります。
+
+- 参加: `offer` を送り、`poll` でホストの `answer` を待つ
+- 初期状態: ホストから `{t:'i', lane, top, els}` が届く
+- 書き込み: `{t:'o', i, a:[要素], d:[削除するid]}` を送り、`{t:'k'}`（受理）か `{t:'n'}`（拒否）を待つ
+- 要素の id は `id % 16 === lane` で、ホストの `top` より大きくする
+
+ホストがルームを開いている間しか使えません。
+
+## インストール
+
+```sh
+git clone https://github.com/serkenn/tegaki-skill.git
+cd tegaki-skill
+npm install
+```
+
+Claude Code のスキルとして使うには、ディレクトリを `~/.claude/skills/tegaki` にリンクします。
+
+```sh
+ln -s "$PWD" ~/.claude/skills/tegaki
+```
+
+## 使い方
+
+```sh
+R='https://tegaki.kaitoranma.com/#r=<24桁のID>'
+
+node scripts/tegaki.mjs "$R" dump room.json
+node scripts/tegaki.mjs "$R" text "手書き 手書き 手書きの家訓\n十秒以内に習得する義務"
+node scripts/tegaki.mjs "$R" text "見出し" --x 0 --y -200 --tier -1
+node scripts/tegaki.mjs "$R" add elements.json
+node scripts/tegaki.mjs "$R" del <id>
+```
+
+要素の形式は [SKILL.md](SKILL.md) を参照してください。
+
+## License
+
+MIT
