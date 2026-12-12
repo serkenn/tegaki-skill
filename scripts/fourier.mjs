@@ -417,7 +417,7 @@ export function paintGroups(st, { lanes = [3, 15], minLen = 8, maxPts = 39000 } 
       tour.push({ p, jump: tour.length ? Math.sqrt(bd) : 0 });
       cur = p.slice(-2);
     }
-    const cuts = new Set(tour.map((t, i) => [t.jump, i]).sort((a, b) => b[0] - a[0]).slice(0, n - 1).map(([, i]) => i));
+    const cuts = new Set(tour.map((t, i) => [t.jump, i]).filter(([, i]) => i > 0).sort((a, b) => b[0] - a[0]).slice(0, n - 1).map(([, i]) => i));
     let line = [];
     const flush = () => {
       if (line.length >= 4) {
@@ -426,8 +426,75 @@ export function paintGroups(st, { lanes = [3, 15], minLen = 8, maxPts = 39000 } 
       }
       line = [];
     };
-    tour.forEach((t, i) => { if (cuts.has(i)) flush(); line.push(...t.p); });
-    flush();
+    const groups = [[]];
+    tour.forEach((t, i) => { if (cuts.has(i)) groups.push([]); groups[groups.length - 1].push(t.p); });
+    for (const g of groups) if (g.length) { line = retraced(g, maxPts); flush(); }
   }
   return out;
+}
+
+// Douglas-Peucker for retrace paths (they lie on ink already, so precision is cheap to drop).
+function thin(p, tol) {
+  const n = p.length / 2;
+  if (n < 3) return p;
+  const keep = new Uint8Array(n);
+  keep[0] = keep[n - 1] = 1;
+  const st = [[0, n - 1]];
+  while (st.length) {
+    const [a, b] = st.pop(), ax = p[2 * a], ay = p[2 * a + 1], dx = p[2 * b] - ax, dy = p[2 * b + 1] - ay, L = Math.hypot(dx, dy);
+    let best = -1, bd = tol;
+    for (let i = a + 1; i < b; i++) {
+      const d = L ? Math.abs(dy * (p[2 * i] - ax) - dx * (p[2 * i + 1] - ay)) / L : Math.hypot(p[2 * i] - ax, p[2 * i + 1] - ay);
+      if (d > bd) { bd = d; best = i; }
+    }
+    if (best >= 0) { keep[best] = 1; st.push([a, best], [best, b]); }
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) if (keep[i]) out.push(p[2 * i], p[2 * i + 1]);
+  return out;
+}
+
+// One polyline through strokes `g` whose visible joins are as short as possible:
+// the next stroke is the one closest to *anything already drawn*, and the pen
+// gets there by walking back over its own ink, then makes one short jump.
+function retraced(g, maxPts) {
+  const left = g.map(p => p.slice());
+  // best[i] = { d, at (index into line points), rev } for the nearest end of stroke i
+  const best = left.map(() => ({ d: Infinity, at: 0, rev: false }));
+  const line = [];
+  const own = []; // indices of line points that are real ink (not retrace copies)
+  const offer = from => {
+    for (let k = from; k < line.length / 2; k++) {
+      const x = line[2 * k], y = line[2 * k + 1];
+      left.forEach((p, i) => {
+        if (!p) return;
+        const da = (p[0] - x) ** 2 + (p[1] - y) ** 2, db = (p[p.length - 2] - x) ** 2 + (p[p.length - 1] - y) ** 2;
+        if (da < best[i].d) best[i] = { d: da, at: k, rev: false };
+        if (db < best[i].d) best[i] = { d: db, at: k, rev: true };
+      });
+    }
+  };
+  // start with the longest stroke
+  let first = 0;
+  left.forEach((p, i) => { if (p.length > left[first].length) first = i; });
+  line.push(...left[first]);
+  left[first] = null;
+  offer(0);
+  for (let done = 1; done < left.length; done++) {
+    let bi = -1;
+    left.forEach((p, i) => { if (p && (bi < 0 || best[i].d < best[bi].d)) bi = i; });
+    let p = left[bi];
+    const { at, rev } = best[bi];
+    left[bi] = null;
+    if (rev) { const q = []; for (let i = p.length - 2; i >= 0; i -= 2) q.push(p[i], p[i + 1]); p = q; }
+    // walk back from the pen to point `at` along what is already drawn
+    const back = [];
+    for (let k = line.length / 2 - 2; k >= at; k--) back.push(line[2 * k], line[2 * k + 1]);
+    const path = thin(back, 0.5);
+    const start = line.length / 2;
+    if ((line.length + path.length + p.length) / 2 <= maxPts) line.push(...path);
+    line.push(...p);
+    offer(start + path.length / 2); // only the new stroke is new ink worth attaching to
+  }
+  return line;
 }
