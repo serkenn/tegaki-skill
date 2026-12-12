@@ -5,7 +5,7 @@
 //
 //   node tegaki.mjs <room-url|id> dump [out.json]
 //   node tegaki.mjs <room-url|id> text "文字列" [--x N] [--y N] [--tier T]
-//   node tegaki.mjs <room-url|id> hand "文字列" [--x N] [--y N] [--size 56] [--tier 0] [--seed N] [--replace id,id] [--preview out.svg]
+//   node tegaki.mjs <room-url|id> hand "文字列" [--x N] [--y N] [--size 56] [--tier 0] [--seed N] [--brush] [--vertical] [--wobble 1] [--replace id,id|all] [--preview out.svg]
 //   node tegaki.mjs <room-url|id> add elements.json
 //   node tegaki.mjs <room-url|id> del <id> [<id> ...]
 //
@@ -33,7 +33,8 @@ const argv = process.argv.slice(2);
 const flags = {};
 const pos = [];
 for (let i = 0; i < argv.length; i++) {
-  if (argv[i].startsWith('--')) flags[argv[i].slice(2)] = argv[++i];
+  const BOOL = new Set(['brush', 'vertical']);
+  if (argv[i].startsWith('--')) flags[argv[i].slice(2)] = BOOL.has(argv[i].slice(2)) ? true : argv[++i];
   else pos.push(argv[i]);
 }
 const [roomArg, cmd = 'dump', ...rest] = pos;
@@ -189,7 +190,7 @@ async function handStrokes() {
   const s = rest.join(' ').replace(/\\n/g, '\n');
   if (!s) die('hand: nothing to write');
   const size = flags.size !== undefined ? +flags.size : 56;
-  const r = await handwrite(s, { x: flags.x !== undefined ? +flags.x : 0, y: flags.y !== undefined ? +flags.y : 0, size, seed: flags.seed !== undefined ? +flags.seed : 1 });
+  const r = await handwrite(s, { x: flags.x !== undefined ? +flags.x : 0, y: flags.y !== undefined ? +flags.y : 0, size, seed: flags.seed !== undefined ? +flags.seed : 1, brush: 'brush' in flags, vertical: 'vertical' in flags, pen: widthOf(flags.tier !== undefined ? +flags.tier : 0), wobble: flags.wobble !== undefined ? +flags.wobble : 1 });
   if (r.missing.length) log(`no stroke data for: ${[...new Set(r.missing)].join('')} (left blank)`);
   return r.strokes;
 }
@@ -228,7 +229,7 @@ async function main() {
     console.log(`added text #${el.id}`);
   } else if (cmd === 'hand') {
     const strokes = await handStrokes();
-    const replace = flags.replace ? String(flags.replace).split(',').map(Number) : [];
+    const replace = flags.replace === 'all' ? els.map(e => e.id) : flags.replace ? String(flags.replace).split(',').map(Number) : [];
     const add = strokes.map(p => ({ id: newId(), k: 0, t: tier, p }));
     for (let i = 0; i < add.length; i += 2000) await op(add.slice(i, i + 2000), i ? [] : replace);
     console.log(`added ${add.length} strokes${replace.length ? `, removed ${replace.join(' ')}` : ''}`);

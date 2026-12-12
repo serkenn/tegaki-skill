@@ -25,7 +25,7 @@ description: てがき（tegaki.kaitoranma.com）の共同編集ルームに、�
 ```sh
 node "$SKILL/scripts/tegaki.mjs" <room> dump [out.json]        # 中身の要約と文字要素を表示。out.json に全要素を保存
 node "$SKILL/scripts/tegaki.mjs" <room> text "1行目\n2行目" [--x N] [--y N] [--tier T]
-node "$SKILL/scripts/tegaki.mjs" <room> hand "1行目\n2行目" [--x N] [--y N] [--size 56] [--seed N] [--replace id,id] [--preview out.svg]
+node "$SKILL/scripts/tegaki.mjs" <room> hand "1行目\n2行目" [--x N] [--y N] [--size 56] [--seed N] [--brush] [--vertical] [--wobble 1] [--replace id,id|all] [--preview out.svg]
 node "$SKILL/scripts/tegaki.mjs" <room> add elements.json      # 要素をまとめて追加（id は自動で振る）
 node "$SKILL/scripts/tegaki.mjs" <room> del <id> [<id> ...]    # 要素を削除
 ```
@@ -37,6 +37,9 @@ node "$SKILL/scripts/tegaki.mjs" <room> del <id> [<id> ...]    # 要素を削除
    手書きの線で書くときは `hand`。KanjiVG の筆順データ（漢字・かな・英数字）に揺らぎを加えてペンの線にする。
    `--size` は 1 字の大きさ（既定 56）、行送りは 1.45 倍。`--preview out.svg` を付けると送らずに SVG だけ書き出すので、
    先に見た目を確かめられる。`--replace` に id を渡すと、その要素を消して同時に置き換える。
+   `--brush` は書道風（1 画を筆の形に沿った往復線で塗り、入り・止め・払いで太さを変える）。`--vertical` は縦書き（右の列から左へ）。
+   `--replace all` は部屋の全要素を消すので、ホストや他の人が描いたものも消える。
+   置き換えは `dump out.json` で自分の lane の id（`id % 16 === lane`）を拾って渡す方が安全。
    置く位置は `dump` の `view`（ホストの画面に見えている範囲）の中に収まるように選ぶ。
 3. もう一度 `dump` して、追加された id を確かめる。間違えたら `del <id>` で消す。
 

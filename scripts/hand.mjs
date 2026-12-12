@@ -60,7 +60,11 @@ function samplePath(d, step = 1.5) {
   return out;
 }
 
-const strokesOf = svg => [...svg.matchAll(/<path[^>]*\sd="([^"]+)"/g)].map(m => samplePath(m[1]));
+// Each stroke: its KanjiVG stroke type (e.g. ㇒ left sweep) and sampled points.
+const strokesOf = svg => [...svg.matchAll(/<path([^>]*)\sd="([^"]+)"/g)].map(m => ({
+  type: (/kvg:type="([^"]*)"/.exec(m[1]) || [])[1] || '',
+  pts: samplePath(m[2]),
+}));
 
 // Small deterministic PRNG so the same seed gives the same handwriting.
 function rng(seed) {
@@ -69,37 +73,107 @@ function rng(seed) {
 }
 
 const narrow = c => /[\u0000-ÿ｡-ﾟ]/.test(c);
+const small = c => /[ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ]/.test(c);
+
+// Brush width along a stroke (s: 0..1 of its length), by KanjiVG stroke type.
+// 払い taper out, 点 swell, everything else ends in a 止め.
+function brushProfile(type) {
+  const t = type.replace(/[a-z/]/g, '');
+  const ease = (a, b, f) => a + (b - a) * Math.min(1, Math.max(0, f));
+  if (/[㇏㇂㇝]/.test(t)) return s => (s < 0.1 ? ease(0.55, 0.8, s / 0.1) : s < 0.78 ? ease(0.8, 1.35, (s - 0.1) / 0.68) : ease(1.35, 0.05, (s - 0.78) / 0.22));
+  if (/[㇒㇓㇀㇚㇙㇟㇈㇆㇌㇉㇠㇊㇋]/.test(t)) return s => (s < 0.12 ? ease(0.75, 1.1, s / 0.12) : s < 0.5 ? ease(1.1, 0.9, (s - 0.12) / 0.38) : ease(0.9, 0.08, (s - 0.5) / 0.5));
+  if (t.startsWith('㇔')) return s => ease(0.35, 1.25, s);
+  return s => (s < 0.1 ? ease(0.7, 1.15, s / 0.1) : s < 0.85 ? ease(1.0, 0.82, (s - 0.1) / 0.75) : ease(0.82, 1.05, (s - 0.85) / 0.15));
+}
+
+// Fill a brush-shaped band around a centre line with one back-and-forth path,
+// since a tegaki pen stroke has a constant width.
+function brushStroke(pts, type, maxW, pen) {
+  const n = pts.length;
+  if (n < 2) return null;
+  const len = [0];
+  for (let i = 1; i < n; i++) len.push(len[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  const L = len[n - 1] || 1, prof = brushProfile(type);
+  const nx = [], ny = [], half = [];
+  for (let i = 0; i < n; i++) {
+    const a = pts[Math.max(0, i - 2)], b = pts[Math.min(n - 1, i + 2)];
+    const dx = b[0] - a[0], dy = b[1] - a[1], d = Math.hypot(dx, dy) || 1;
+    nx.push(-dy / d); ny.push(dx / d);
+    // horizontal movement is drawn thinner than vertical, as with a real brush
+    const dirK = 0.72 + 0.38 * Math.abs(dy / d);
+    half.push(Math.max(0, (maxW * prof(len[i] / L) * dirK - pen) / 2));
+  }
+  const top = Math.max(...half), K = Math.max(1, Math.ceil((2 * top) / (pen * 0.7)) + 1);
+  const out = [];
+  for (let j = 0; j < K; j++) {
+    const f = K === 1 ? 0 : -1 + (2 * j) / (K - 1);
+    const idx = j % 2 ? [...pts.keys()].reverse() : [...pts.keys()];
+    for (const i of idx) out.push(pts[i][0] + nx[i] * f * half[i], pts[i][1] + ny[i] * f * half[i]);
+  }
+  return out;
+}
 
 /**
+ * Lay out text as handwriting strokes.
+ * opts: x, y (top-left; for vertical the top-left of the whole block), size (per glyph),
+ *       line (line pitch in glyph sizes), seed, wobble, brush (calligraphy), vertical (縦書き, right to left), pen (pen width in world units)
  * @returns {Promise<{strokes: number[][], missing: string[]}>} flat [x0,y0,x1,y1,...] per stroke
  */
-export async function handwrite(text, { x = 0, y = 0, size = 56, line = 1.45, seed = 1, wobble = 1 } = {}) {
+export async function handwrite(text, { x = 0, y = 0, size = 56, line = 1.45, seed = 1, wobble = 1, brush = false, vertical = false, pen = 2.5 } = {}) {
   const R = rng(seed), J = (a) => (R() * 2 - 1) * a * wobble;
   const strokes = [], missing = [];
   const lines = text.split('\n');
+  const step = brush ? 0.9 : 1.5;
   for (let li = 0; li < lines.length; li++) {
-    let pen = x + J(size * 0.08), drift = J(size * 0.05);
+    // horizontal: lines go down; vertical: columns go from right to left
+    let adv = J(size * 0.08), drift = J(size * 0.05);
+    const colX = x + (lines.length - 1 - li) * size * line;
     for (const c of lines[li]) {
-      const adv = (narrow(c) ? 0.62 : 1) * size;
-      if (c === ' ' || c === '　') { pen += adv * (c === ' ' ? 0.6 : 1); continue; }
+      const w = (narrow(c) && !vertical ? 0.62 : 1) * size;
+      if (c === ' ' || c === '　') { adv += (c === ' ' ? 0.6 : 1) * size * (vertical ? 0.8 : 1); continue; }
       const svg = await glyph(c);
-      if (!svg) { missing.push(c); pen += adv; continue; }
+      if (!svg) { missing.push(c); adv += w; continue; }
       drift += J(size * 0.02);
-      const k = size / BOX * (1 + J(0.05)), rot = J(0.05), cos = Math.cos(rot), sin = Math.sin(rot);
-      const gx = pen + (narrow(c) ? -size * 0.19 : 0) + J(size * 0.03), gy = y + li * size * line + drift;
-      for (const s of strokesOf(svg)) {
-        const dx = J(BOX * 0.012), dy = J(BOX * 0.012);
-        let nx = 0, ny = 0;
-        const p = [];
-        for (const [px, py] of s) {
-          nx = nx * 0.8 + J(0.35); ny = ny * 0.8 + J(0.35); // slow, smooth tremor
-          const u = px - BOX / 2 + dx + nx, v = py - BOX / 2 + dy + ny;
-          p.push(gx + size / 2 + (u * cos - v * sin) * k, gy + size / 2 + (u * sin + v * cos) * k);
-        }
-        if (p.length >= 4) strokes.push(p.map(n => Math.round(n * 100) / 100));
+      const k = size / BOX * (1 + J(0.05)), rot = J(brush ? 0.03 : 0.05), cos = Math.cos(rot), sin = Math.sin(rot);
+      let gx, gy;
+      if (vertical) {
+        gx = colX + drift + J(size * 0.03);
+        gy = y + adv;
+        if (small(c)) { gx += size * 0.2; gy -= size * 0.25; }
+      } else {
+        gx = x + adv + (narrow(c) ? -size * 0.19 : 0) + J(size * 0.03);
+        gy = y + li * size * line + drift;
       }
-      pen += adv * (1 + J(0.04));
+      for (const { type, pts } of strokesOf(svg)) {
+        const dx = J(BOX * 0.012), dy = J(BOX * 0.012);
+        let tx = 0, ty = 0;
+        const p = [];
+        for (const [px, py] of pts) {
+          tx = tx * 0.8 + J(brush ? 0.15 : 0.35); ty = ty * 0.8 + J(brush ? 0.15 : 0.35); // slow, smooth tremor
+          const u = px - BOX / 2 + dx + tx, v = py - BOX / 2 + dy + ty;
+          p.push([gx + size / 2 + (u * cos - v * sin) * k, gy + size / 2 + (u * sin + v * cos) * k]);
+        }
+        if (p.length < 2) continue;
+        const flat = brush ? brushStroke(resample(p, step), type, size * 0.1 * (1 + J(0.08)), pen) : p.flat();
+        if (flat && flat.length >= 4) strokes.push(flat.map(n => Math.round(n * 100) / 100));
+      }
+      adv += (vertical ? (narrow(c) ? 0.8 : 1.02) * size : w) * (1 + J(0.04));
     }
   }
   return { strokes, missing };
+}
+
+// Evenly spaced points along a polyline.
+function resample(p, step) {
+  const out = [p[0]];
+  let carry = 0;
+  for (let i = 1; i < p.length; i++) {
+    const [ax, ay] = p[i - 1], [bx, by] = p[i], d = Math.hypot(bx - ax, by - ay);
+    let t = step - carry;
+    while (t <= d) { out.push([ax + (bx - ax) * t / d, ay + (by - ay) * t / d]); t += step; }
+    carry = d - (t - step);
+  }
+  const l = p[p.length - 1], o = out[out.length - 1];
+  if (Math.hypot(l[0] - o[0], l[1] - o[1]) > 0.01) out.push(l);
+  return out;
 }
