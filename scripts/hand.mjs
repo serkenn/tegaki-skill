@@ -15,6 +15,8 @@ const FALLBACK = {
   '〇': 'M54.5,16C75.5,16 92.5,33 92.5,54.5C92.5,76 75.5,93 54.5,93C33.5,93 16.5,76 16.5,54.5C16.5,33 33.5,16 54.5,16',
   '（': 'M72,12C52,30 52,79 72,97',
   '）': 'M37,12C57,30 57,79 37,97',
+  '【': 'M74,12L44,12L44,97L74,97',
+  '】': 'M35,12L65,12L65,97L35,97',
 };
 
 async function glyph(c) {
@@ -82,7 +84,7 @@ function rng(seed) {
 
 const narrow = c => /[\u0000-ÿ｡-ﾟ]/.test(c);
 // Vertical writing: these turn 90° clockwise, and 、。 sit at the top right.
-const turn = c => /[ー（）「」『』〜～…‥―‐\-]/.test(c);
+const turn = c => /[ー（）【】「」『』〜～…‥―‐\-]/.test(c);
 const corner = c => /[、。，．]/.test(c);
 const hang = c => /[、。，．）」』！？]/.test(c); // never start a column with these
 
