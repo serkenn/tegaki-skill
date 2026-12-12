@@ -44,10 +44,14 @@ node scripts/tegaki.mjs "$R" del <id>
 ### 画像をフーリエ級数で描く
 
 ```sh
-node scripts/tegaki.mjs "$R" fourier logo.png --terms 60                         # 輪郭ごとに近似
-node scripts/tegaki.mjs "$R" fourier logo.png --single --terms 30 --animate trace # 円が一筆書きで描く
-node scripts/tegaki.mjs "$R" fourier logo.png --animate grow --frames 24          # 項数を増やしながら描く
+node scripts/tegaki.mjs "$R" fourier photo.jpg --preview out.svg     # 送らずに確認
+node scripts/tegaki.mjs "$R" fourier photo.jpg --animate trace       # 回転する円が描いていく（10 秒）
+node scripts/tegaki.mjs "$R" fourier logo.png --terms 40             # 40 項で滑らかに
+node scripts/tegaki.mjs "$R" fourier logo.png --animate grow         # 項数を増やしながら形を出す
 ```
+
+エッジ検出で線を取り出し、全部を 1 本の道（線のあいだはペンを上げる）につないで FFT します。
+`trace` のエピサイクルは保存されないゴーストとして流し、線は描き終わるたびに確定します。
 
 ### 自分で部屋を開く
 

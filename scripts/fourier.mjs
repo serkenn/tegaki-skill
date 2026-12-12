@@ -1,6 +1,13 @@
-// Draw an image with Fourier series: threshold it, trace the outlines
-// (marching squares), and rebuild each outline - or one path joining them
-// all - from its lowest-frequency Fourier terms.
+// Draw an image as a Fourier series.
+//
+// 1. Find the lines of the image: Canny edges walked into pixel chains
+//    (default), or the outlines of the thresholded shape (--outline).
+// 2. Join every chain into one closed path, nearest end first, marking the
+//    jumps between chains as pen-up.
+// 3. Resample the path evenly and take its FFT. With all terms the series
+//    gives the path back exactly; fewer terms smooth it.
+// 4. Draw the pen-down parts of the reconstruction. While animating, the
+//    rotating circles (epicycles) are sent as a transient "ghost".
 
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -32,21 +39,94 @@ export function loadImage(path) {
   }
 }
 
-// ---- grayscale (on white), downscaled so the longer side is at most `max` ----
+// Grayscale on white, box-downscaled so the longer side is at most `max`.
 function gray(img, max) {
-  const s = Math.max(1, Math.max(img.w, img.h) / max), w = Math.max(1, Math.round(img.w / s)), h = Math.max(1, Math.round(img.h / s));
+  const s = Math.max(1, Math.max(img.w, img.h) / max), w = Math.max(8, Math.round(img.w / s)), h = Math.max(8, Math.round(img.h / s));
   const g = new Float32Array(w * h), n = new Float32Array(w * h);
   for (let y = 0; y < img.h; y++) {
-    const gy = Math.min(h - 1, Math.floor(y / s));
+    const gy = Math.min(h - 1, Math.floor((y * h) / img.h));
     for (let x = 0; x < img.w; x++) {
       const i = (y * img.w + x) * 4, a = img.data[i + 3] / 255;
       const v = (0.299 * img.data[i] + 0.587 * img.data[i + 1] + 0.114 * img.data[i + 2]) * a + 255 * (1 - a);
-      const j = gy * w + Math.min(w - 1, Math.floor(x / s));
+      const j = gy * w + Math.min(w - 1, Math.floor((x * w) / img.w));
       g[j] += v; n[j]++;
     }
   }
   for (let i = 0; i < g.length; i++) g[i] /= n[i] || 1;
   return { w, h, g };
+}
+
+// ---- Canny: 5x5 binomial blur, Sobel, non-maximum suppression, hysteresis ----
+function canny(g, w, h, hiPct = 0.7, loRatio = 0.35) {
+  const n = w * h, K = [1, 4, 6, 4, 1], tmp = new Float32Array(n), b = new Float32Array(n);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let a = 0;
+    for (let k = -2; k <= 2; k++) a += K[k + 2] * g[y * w + Math.min(w - 1, Math.max(0, x + k))];
+    tmp[y * w + x] = a / 16;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let a = 0;
+    for (let k = -2; k <= 2; k++) a += K[k + 2] * tmp[Math.min(h - 1, Math.max(0, y + k)) * w + x];
+    b[y * w + x] = a / 16;
+  }
+  const mag = new Float32Array(n), dir = new Uint8Array(n);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const p = y * w + x;
+    const gx = -b[p - w - 1] - 2 * b[p - 1] - b[p + w - 1] + b[p - w + 1] + 2 * b[p + 1] + b[p + w + 1];
+    const gy = -b[p - w - 1] - 2 * b[p - w] - b[p - w + 1] + b[p + w - 1] + 2 * b[p + w] + b[p + w + 1];
+    mag[p] = Math.hypot(gx, gy);
+    let a = (Math.atan2(gy, gx) * 180) / Math.PI;
+    if (a < 0) a += 180;
+    dir[p] = a < 22.5 || a >= 157.5 ? 0 : a < 67.5 ? 1 : a < 112.5 ? 2 : 3;
+  }
+  const nms = new Float32Array(n), off = [[1, 0], [1, 1], [0, 1], [-1, 1]];
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const p = y * w + x, [ox, oy] = off[dir[p]], m = mag[p];
+    if (m >= mag[p + oy * w + ox] && m >= mag[p - oy * w - ox]) nms[p] = m;
+  }
+  const vals = [];
+  for (let i = 0; i < n; i++) if (nms[i] > 0) vals.push(nms[i]);
+  vals.sort((a, c) => a - c);
+  const hi = vals.length ? vals[Math.floor(vals.length * hiPct)] : 1, lo = hi * loRatio;
+  const e = new Uint8Array(n), st = [];
+  for (let i = 0; i < n; i++) if (nms[i] >= hi) { e[i] = 1; st.push(i); }
+  while (st.length) {
+    const p = st.pop(), y = (p / w) | 0, x = p % w;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const yy = y + dy, xx = x + dx;
+      if (yy < 0 || xx < 0 || yy >= h || xx >= w) continue;
+      const q = yy * w + xx;
+      if (!e[q] && nms[q] >= lo) { e[q] = 1; st.push(q); }
+    }
+  }
+  return e;
+}
+
+// Walk edge pixels into chains, starting from line ends (one neighbour) first.
+const NB = [[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [-1, -1], [1, -1]];
+function chainsOf(e, w, h) {
+  const seen = new Uint8Array(w * h), out = [];
+  const deg = p => { let c = 0; const y = (p / w) | 0, x = p % w; for (const [dx, dy] of NB) { const xx = x + dx, yy = y + dy; if (xx >= 0 && yy >= 0 && xx < w && yy < h && e[yy * w + xx]) c++; } return c; };
+  const walk = s => {
+    const c = [];
+    let p = s;
+    while (p >= 0) {
+      seen[p] = 1;
+      const y = (p / w) | 0, x = p % w;
+      c.push([x, y]);
+      p = -1;
+      for (const [dx, dy] of NB) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const q = yy * w + xx;
+        if (e[q] && !seen[q]) { p = q; break; }
+      }
+    }
+    return c;
+  };
+  for (let p = 0; p < w * h; p++) if (e[p] && !seen[p] && deg(p) === 1) out.push(walk(p));
+  for (let p = 0; p < w * h; p++) if (e[p] && !seen[p]) out.push(walk(p));
+  return out.filter(c => c.length >= 4);
 }
 
 function otsu(g) {
@@ -65,35 +145,32 @@ function otsu(g) {
   return th;
 }
 
-// ---- marching squares: closed outlines of the foreground mask ----
-function contours(mask, w, h) {
+// Marching squares: closed outlines of a binary mask (each returned closed).
+function outlinesOf(mask, w, h) {
   const W = w + 2, H = h + 2, at = (x, y) => (x <= 0 || y <= 0 || x > w || y > h ? 0 : mask[(y - 1) * w + (x - 1)]);
   // Every cell-edge midpoint on the boundary touches exactly two segments, so
-  // the segments link into closed loops without caring about their direction.
+  // the segments link into loops without caring about their direction.
   const adj = new Map(), pt = new Map();
-  const key = (x2, y2) => y2 * (2 * W + 2) + x2; // coordinates doubled so midpoints are integers
+  const key = (x2, y2) => y2 * (2 * W + 2) + x2; // doubled coordinates: midpoints are integers
   const seg = (a, b) => {
     const ka = key(...a), kb = key(...b);
     pt.set(ka, a); pt.set(kb, b);
     (adj.get(ka) || adj.set(ka, []).get(ka)).push(kb);
     (adj.get(kb) || adj.set(kb, []).get(kb)).push(ka);
   };
-  for (let y = 0; y < H - 1; y++) {
-    for (let x = 0; x < W - 1; x++) {
-      const tl = at(x, y), tr = at(x + 1, y), br = at(x + 1, y + 1), bl = at(x, y + 1);
-      const c = tl * 8 + tr * 4 + br * 2 + bl;
-      if (!c || c === 15) continue;
-      const T = [2 * x + 1, 2 * y], R = [2 * x + 2, 2 * y + 1], B = [2 * x + 1, 2 * y + 2], L = [2 * x, 2 * y + 1];
-      switch (c) {
-        case 1: case 14: seg(L, B); break;
-        case 2: case 13: seg(B, R); break;
-        case 3: case 12: seg(L, R); break;
-        case 4: case 11: seg(T, R); break;
-        case 6: case 9: seg(T, B); break;
-        case 7: case 8: seg(L, T); break;
-        case 5: seg(T, R); seg(L, B); break; // saddles: keep diagonal foreground pixels apart
-        case 10: seg(L, T); seg(B, R); break;
-      }
+  for (let y = 0; y < H - 1; y++) for (let x = 0; x < W - 1; x++) {
+    const c = at(x, y) * 8 + at(x + 1, y) * 4 + at(x + 1, y + 1) * 2 + at(x, y + 1);
+    if (!c || c === 15) continue;
+    const T = [2 * x + 1, 2 * y], R = [2 * x + 2, 2 * y + 1], B = [2 * x + 1, 2 * y + 2], L = [2 * x, 2 * y + 1];
+    switch (c) {
+      case 1: case 14: seg(L, B); break;
+      case 2: case 13: seg(B, R); break;
+      case 3: case 12: seg(L, R); break;
+      case 4: case 11: seg(T, R); break;
+      case 6: case 9: seg(T, B); break;
+      case 7: case 8: seg(L, T); break;
+      case 5: seg(T, R); seg(L, B); break; // saddles: keep diagonal pixels apart
+      case 10: seg(L, T); seg(B, R); break;
     }
   }
   const out = [], seen = new Set();
@@ -108,103 +185,190 @@ function contours(mask, w, h) {
       const nb = adj.get(k), nk = nb[0] !== prev ? nb[0] : nb[1];
       prev = k; k = nk;
     }
-    if (loop.length >= 8) out.push(loop);
+    if (loop.length >= 8) out.push([...loop, loop[0]]);
   }
   return out;
 }
 
-const plen = p => { let L = 0; for (let i = 1; i < p.length; i++) L += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]); return L; };
-
-// Resample a polyline to n points evenly spaced by arc length.
-function resample(p, n, closed) {
-  const q = closed ? [...p, p[0]] : p, cum = [0];
-  for (let i = 1; i < q.length; i++) cum.push(cum[i - 1] + Math.hypot(q[i][0] - q[i - 1][0], q[i][1] - q[i - 1][1]));
-  const L = cum[cum.length - 1] || 1, out = [];
-  let j = 1;
-  for (let i = 0; i < n; i++) {
-    const d = (L * i) / (closed ? n : n - 1);
-    while (j < q.length - 1 && cum[j] < d) j++;
-    const f = (d - cum[j - 1]) / (cum[j] - cum[j - 1] || 1);
-    out.push([q[j - 1][0] + (q[j][0] - q[j - 1][0]) * f, q[j - 1][1] + (q[j][1] - q[j - 1][1]) * f]);
-  }
-  return out;
-}
-
-// ---- discrete Fourier series of a closed complex path ----
-// Returns terms sorted by amplitude: { k (frequency), re, im, r (amplitude), ph (phase) }.
-export function dft(pts, K) {
-  const N = pts.length, terms = [];
-  for (let k = -K; k <= K; k++) {
-    let re = 0, im = 0;
-    for (let n = 0; n < N; n++) {
-      const a = (-2 * Math.PI * k * n) / N, c = Math.cos(a), s = Math.sin(a);
-      re += pts[n][0] * c - pts[n][1] * s;
-      im += pts[n][0] * s + pts[n][1] * c;
+// One closed path through all chains, nearest end first. pen[i] = 1 when the
+// segment arriving at point i is drawn.
+function buildPath(cs) {
+  const left = cs.slice(), pts = [], pen = [];
+  let cur = [0, 0];
+  while (left.length) {
+    let bi = 0, rev = false, bd = Infinity;
+    for (let i = 0; i < left.length; i++) {
+      const c = left[i], a = c[0], b = c[c.length - 1];
+      const da = (a[0] - cur[0]) ** 2 + (a[1] - cur[1]) ** 2, db = (b[0] - cur[0]) ** 2 + (b[1] - cur[1]) ** 2;
+      if (da < bd) { bd = da; bi = i; rev = false; }
+      if (db < bd) { bd = db; bi = i; rev = true; }
     }
-    re /= N; im /= N;
-    terms.push({ k, re, im, r: Math.hypot(re, im), ph: Math.atan2(im, re) });
+    const c = left.splice(bi, 1)[0];
+    if (rev) c.reverse();
+    c.forEach((p, i) => { pts.push(p); pen.push(i ? 1 : 0); });
+    cur = c[c.length - 1];
   }
-  return terms.sort((a, b) => b.r - a.r);
+  pts.push(pts[0]);
+  pen.push(0);
+  return { pts, pen };
 }
 
-// Point at time t (0..1) using the first `use` terms; also returns the epicycle chain.
-export function evalSeries(terms, t, use = terms.length, chain = false) {
-  let x = 0, y = 0;
-  const c = chain ? [] : null;
-  for (let i = 0; i < use && i < terms.length; i++) {
-    const { k, r, ph } = terms[i], a = 2 * Math.PI * k * t + ph;
-    if (chain) c.push([x, y, r]);
-    x += r * Math.cos(a); y += r * Math.sin(a);
+// Even arc-length samples; N is a power of two (for the FFT).
+function resample({ pts, pen }, spacing, maxN) {
+  const M = pts.length, cum = new Float64Array(M);
+  for (let i = 1; i < M; i++) cum[i] = cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  const L = cum[M - 1];
+  let N = 1024;
+  while (N < L / spacing && N < maxN) N *= 2;
+  const re = new Float64Array(N), im = new Float64Array(N), up = new Uint8Array(N);
+  let i = 1;
+  for (let k = 0; k < N; k++) {
+    const s = (L * k) / N;
+    while (i < M - 1 && cum[i] < s) i++;
+    const seg = cum[i] - cum[i - 1], f = seg ? (s - cum[i - 1]) / seg : 0;
+    re[k] = pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * f;
+    im[k] = pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * f;
+    up[k] = pen[i];
   }
-  return chain ? { x, y, chain: c } : { x, y };
+  return { re, im, pen: up, N };
 }
 
-export function curve(terms, use, n) {
+// In-place radix-2 FFT (inverse: conjugate trick, caller divides by N).
+function fft(re, im, inverse = false) {
+  const N = re.length;
+  if (inverse) for (let i = 0; i < N; i++) im[i] = -im[i];
+  for (let i = 1, j = 0; i < N; i++) {
+    let bit = N >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= N; len <<= 1) {
+    const ang = (-2 * Math.PI) / len, wr = Math.cos(ang), wi = Math.sin(ang), h = len >> 1;
+    for (let i = 0; i < N; i += len) {
+      let cr = 1, ci = 0;
+      for (let j = 0; j < h; j++) {
+        const a = i + j, b = a + h, tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+        const nr = cr * wr - ci * wi;
+        ci = cr * wi + ci * wr; cr = nr;
+      }
+    }
+  }
+  if (inverse) for (let i = 0; i < N; i++) im[i] = -im[i];
+}
+
+/**
+ * Analyse an image into a Fourier series of one pen path, in image pixels.
+ * opts: outline (thresholded shape outlines instead of edges), threshold, invert,
+ *       detail (working size, px), spacing (px per sample), maxN, hi (edge percentile)
+ * @returns {{ N, pen: Uint8Array, coef: {f, re, im, amp}[], w, h, box: [x0,y0,x1,y1], chains }}
+ *          coef is sorted: the constant term first, then by amplitude.
+ */
+export function analyze(path, { outline = false, threshold, invert = false, detail = 800, spacing = 0.6, maxN = 16384, hi = 0.7 } = {}) {
+  const { w, h, g } = gray(loadImage(path), detail);
+  let chains;
+  if (outline) {
+    const th = threshold ?? otsu(g);
+    let mask = Uint8Array.from(g, v => (v < th ? 1 : 0));
+    if (invert !== (mask.reduce((a, b) => a + b, 0) > mask.length / 2)) mask = mask.map(v => 1 - v); // draw the minority (the ink)
+    chains = outlinesOf(mask, w, h);
+  } else {
+    chains = chainsOf(canny(g, w, h, hi), w, h);
+  }
+  if (!chains.length) throw new Error('no lines found in the image');
+  const R = resample(buildPath(chains), spacing, maxN), N = R.N;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let k = 0; k < N; k++) { x0 = Math.min(x0, R.re[k]); y0 = Math.min(y0, R.im[k]); x1 = Math.max(x1, R.re[k]); y1 = Math.max(y1, R.im[k]); }
+  const re = Float64Array.from(R.re), im = Float64Array.from(R.im);
+  fft(re, im);
+  const coef = [];
+  for (let k = 0; k < N; k++) { const r = re[k] / N, i = im[k] / N; coef.push({ f: k <= N / 2 ? k : k - N, re: r, im: i, amp: Math.hypot(r, i) }); }
+  coef.sort((a, b) => (a.f === 0 ? -1 : b.f === 0 ? 1 : b.amp - a.amp));
+  return { N, pen: R.pen, coef, w, h, box: [x0, y0, x1, y1], chains: chains.length };
+}
+
+// Scale + offset from image pixels to paper coordinates: fit the drawing's box
+// into `target` ([x0,y0,x1,y1]) at `fill` of its size, or use an explicit width / top-left.
+export function placement(a, { target = [-480, -360, 480, 360], fill = 0.7, width, x, y } = {}) {
+  const [bx0, by0, bx1, by1] = a.box, bw = Math.max(1, bx1 - bx0), bh = Math.max(1, by1 - by0);
+  const k = width ? width / bw : Math.min(((target[2] - target[0]) * fill) / bw, ((target[3] - target[1]) * fill) / bh);
+  const ox = x ?? (target[0] + target[2]) / 2 - (bw * k) / 2, oy = y ?? (target[1] + target[3]) / 2 - (bh * k) / 2;
+  return { k, f: (px, py) => [ox + (px - bx0) * k, oy + (py - by0) * k] };
+}
+
+// Path rebuilt from the `use` largest terms (all = exact), by inverse FFT.
+export function rebuild(a, use = a.N) {
+  const re = new Float64Array(a.N), im = new Float64Array(a.N);
+  for (let i = 0; i < Math.min(use, a.N); i++) { const c = a.coef[i], k = (c.f + a.N) % a.N; re[k] = c.re; im[k] = c.im; }
+  fft(re, im, true);
+  return { xs: re, ys: im };
+}
+
+// Douglas-Peucker on a flat [x,y,...] array.
+function simplify(p, tol) {
+  const n = p.length / 2;
+  if (n < 3) return p;
+  const keep = new Uint8Array(n);
+  keep[0] = keep[n - 1] = 1;
+  const st = [[0, n - 1]];
+  while (st.length) {
+    const [a, b] = st.pop();
+    const ax = p[2 * a], ay = p[2 * a + 1], dx = p[2 * b] - ax, dy = p[2 * b + 1] - ay, L = Math.hypot(dx, dy);
+    let best = -1, bd = tol;
+    for (let i = a + 1; i < b; i++) {
+      const d = L ? Math.abs(dy * (p[2 * i] - ax) - dx * (p[2 * i + 1] - ay)) / L : Math.hypot(p[2 * i] - ax, p[2 * i + 1] - ay);
+      if (d > bd) { bd = d; best = i; }
+    }
+    if (best >= 0) { keep[best] = 1; st.push([a, best], [best, b]); }
+  }
   const out = [];
-  for (let i = 0; i <= n; i++) { const { x, y } = evalSeries(terms, i / n, use); out.push(x, y); }
+  for (let i = 0; i < n; i++) if (keep[i]) out.push(p[2 * i], p[2 * i + 1]);
   return out;
 }
 
 /**
- * Trace an image and fit Fourier series.
- * opts: terms (±K frequencies per path), single (join all outlines into one path),
- *       maxPaths, threshold (0-255, default Otsu), invert, detail (trace resolution),
- *       x, y (top-left), width (world units)
- * @returns {{ paths: {terms, n}[], box: [x0,y0,x1,y1] }} terms already in world coordinates
+ * Pen-down runs of a rebuilt path as paper-space strokes.
+ * @returns {{ p: number[], end: number }[]} end = sample index where the stroke finishes
  */
-export function fourierImage(path, { terms = 60, single = false, maxPaths = 40, threshold, invert = false, detail = 360, x, y, width = 600 } = {}) {
-  const { w, h, g } = gray(loadImage(path), detail);
-  const th = threshold ?? otsu(g);
-  let mask = Uint8Array.from(g, v => (v < th ? 1 : 0));
-  const fg = mask.reduce((a, b) => a + b, 0);
-  if (invert !== (fg > mask.length / 2)) mask = mask.map(v => 1 - v); // draw the minority (usually the ink)
-  let loops = contours(mask, w, h).map(p => ({ p, L: plen(p) })).sort((a, b) => b.L - a.L);
-  const minL = Math.max(w, h) * 0.04;
-  loops = loops.filter(c => c.L >= minL).slice(0, maxPaths);
-  if (!loops.length) throw new Error('no outlines found (try --threshold or --invert)');
-  const k = width / w, ox = x ?? -width / 2, oy = y ?? (-h * k) / 2;
-  const world = p => p.map(([a, b]) => [ox + a * k, oy + b * k]);
-  let paths;
-  if (single) {
-    // greedy nearest-neighbour tour; each loop starts at its point closest to the pen
-    const left = loops.map(c => world(c.p)), tour = [];
-    let cur = left.shift();
-    tour.push(...cur);
-    while (left.length) {
-      const [px, py] = tour[tour.length - 1];
-      let bi = 0, bj = 0, bd = Infinity;
-      left.forEach((l, i) => l.forEach(([a, b], j) => { const d = (a - px) ** 2 + (b - py) ** 2; if (d < bd) { bd = d; bi = i; bj = j; } }));
-      cur = left.splice(bi, 1)[0];
-      tour.push(...cur.slice(bj), ...cur.slice(0, bj + 1));
+export function strokes(a, rb, place, tol = 0.25) {
+  const out = [];
+  let cur = null;
+  const flush = end => {
+    if (cur && cur.length >= 4) {
+      const s = simplify(cur, tol).map(v => Math.round(v * 100) / 100);
+      for (let i = 0; i < s.length; i += 39998) out.push({ p: s.slice(Math.max(0, i - 2), i + 39998), end });
     }
-    const N = Math.min(16384, Math.max(2048, 8 * terms));
-    paths = [{ terms: dft(resample(tour, N, true), Math.min(terms, N / 2 - 1)), n: Math.max(400, terms * 8) }];
-  } else {
-    const Lmax = loops[0].L;
-    paths = loops.map(c => {
-      const K = Math.max(3, Math.round(terms * Math.sqrt(c.L / Lmax))), N = Math.max(64, 4 * K + 16);
-      return { terms: dft(resample(world(c.p), N, true), K), n: Math.max(48, K * 8) };
-    });
+    cur = null;
+  };
+  for (let k = 0; k < a.N; k++) {
+    if (a.pen[k]) {
+      if (!cur) { const j = (k - 1 + a.N) % a.N; cur = [...place.f(rb.xs[j], rb.ys[j])]; }
+      cur.push(...place.f(rb.xs[k], rb.ys[k]));
+    } else flush(k);
   }
-  return { paths, box: [ox, oy, ox + width, oy + h * k] };
+  flush(a.N);
+  return out;
+}
+
+// Ghost frame at sample time t: the epicycle chain (each of the first
+// `circles` circles drawn as a polygon) followed by the tip, in paper space.
+export function epicycleGhost(a, t, place, circles = 40) {
+  const pts = [];
+  const push = (px, py) => { const [X, Y] = place.f(px, py); pts.push(Math.round(X * 100) / 100, Math.round(Y * 100) / 100); };
+  let x = 0, y = 0, i = 0;
+  const minR = 1 / place.k; // skip circles under ~1 paper unit
+  for (const c of a.coef) {
+    const ang = (2 * Math.PI * c.f * t) / a.N, ca = Math.cos(ang), sa = Math.sin(ang);
+    const nx = x + c.re * ca - c.im * sa, ny = y + c.re * sa + c.im * ca;
+    if (c.f === 0) { x = nx; y = ny; push(x, y); continue; }
+    if (i++ < circles && c.amp > minR) {
+      push(nx, ny);
+      const segs = Math.max(8, Math.min(32, Math.round((c.amp * place.k) / 3))), vx = nx - x, vy = ny - y;
+      for (let k = 1; k <= segs; k++) { const th = (2 * Math.PI * k) / segs, co = Math.cos(th), si = Math.sin(th); push(x + vx * co - vy * si, y + vx * si + vy * co); }
+    }
+    x = nx; y = ny;
+  }
+  push(x, y);
+  return pts;
 }

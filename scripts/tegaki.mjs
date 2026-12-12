@@ -6,8 +6,8 @@
 //   node tegaki.mjs <room-url|id> dump [out.json]
 //   node tegaki.mjs <room-url|id> text "文字列" [--x N] [--y N] [--tier T]
 //   node tegaki.mjs <room-url|id> hand "文字列" [--x N] [--y N] [--size 56] [--tier 0] [--seed N] [--brush] [--vertical] [--wobble 1] [--replace id,id|all] [--preview out.svg]
-//   node tegaki.mjs <room-url|id> fourier image.png [--terms 60] [--single] [--width 600] [--x N] [--y N] [--threshold 0-255] [--invert]
-//                   [--animate grow|trace] [--fps 8] [--frames 120] [--circles 40] [--replace ids|all] [--preview out.svg]
+//   node tegaki.mjs <room-url|id> fourier image.png [--terms N] [--outline [--threshold 0-255] [--invert]] [--width W --x N --y N]
+//                   [--animate trace|grow] [--duration 10] [--circles 40] [--frames 24] [--replace ids|all] [--preview out.svg]
 //   node tegaki.mjs <room-url|id> add elements.json
 //   node tegaki.mjs <room-url|id> del <id> [<id> ...]
 //   node tegaki.mjs host [--room id] [--load els.json] [--save out.json] [hand options] ["text to write"]
@@ -21,7 +21,7 @@ import { RTCPeerConnection } from 'node-datachannel/polyfill';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { handwrite } from './hand.mjs';
-import { fourierImage, evalSeries, curve } from './fourier.mjs';
+import { analyze, placement, rebuild, strokes, epicycleGhost } from './fourier.mjs';
 
 const ORIGIN = process.env.TEGAKI_ORIGIN || 'https://tegaki.kaitoranma.com';
 const ICE = { iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }] };
@@ -40,7 +40,7 @@ const argv = process.argv.slice(2);
 const flags = {};
 const pos = [];
 for (let i = 0; i < argv.length; i++) {
-  const BOOL = new Set(['brush', 'vertical', 'single', 'invert']);
+  const BOOL = new Set(['brush', 'vertical', 'outline', 'invert']);
   if (argv[i].startsWith('--')) flags[argv[i].slice(2)] = BOOL.has(argv[i].slice(2)) ? true : argv[++i];
   else pos.push(argv[i]);
 }
@@ -333,53 +333,51 @@ async function host(tier) {
   process.on('SIGTERM', stop);
 }
 
-// ---- Fourier drawing ----
+// ---- Fourier drawing (see fourier.mjs) ----
 const num = (k, d) => (flags[k] !== undefined ? +flags[k] : d);
-function fourierFit() {
-  const f = fourierImage(rest[0], {
-    terms: num('terms', 60), single: !!flags.single, maxPaths: num('paths', 40), threshold: flags.threshold !== undefined ? +flags.threshold : undefined,
-    invert: !!flags.invert, detail: num('detail', 360), x: flags.x !== undefined ? +flags.x : undefined, y: flags.y !== undefined ? +flags.y : undefined, width: num('width', 600),
+function fourierSetup(view) {
+  const a = analyze(rest[0], {
+    outline: !!flags.outline, threshold: flags.threshold !== undefined ? +flags.threshold : undefined, invert: !!flags.invert,
+    detail: num('detail', 800), hi: num('edges', 0.7),
   });
-  log(`fourier: ${f.paths.length} path(s), ${f.paths.reduce((a, p) => a + p.terms.length, 0)} terms`);
-  return f;
+  const place = placement(a, { target: view || undefined, width: flags.width !== undefined ? +flags.width : undefined, x: flags.x !== undefined ? +flags.x : undefined, y: flags.y !== undefined ? +flags.y : undefined });
+  const use = Math.min(a.N, num('terms', a.N));
+  const rb = rebuild(a, use), st = strokes(a, rb, place);
+  log(`fourier: ${a.chains} line(s) -> N=${a.N} samples, ${use} terms, ${st.length} stroke(s), scale ${place.k.toFixed(3)}`);
+  return { a, place, use, st, rb };
 }
-const round2 = a => a.map(v => Math.round(v * 100) / 100);
-const fourierFinal = f => f.paths.map(p => round2(curve(p.terms, p.terms.length, p.n)));
 
-// Frames for --animate. Each frame is a list of elements without ids.
-function* fourierFrames(f, tier) {
-  const mode = flags.animate, F = num('frames', mode === 'trace' ? 120 : 24);
-  if (mode === 'grow') {
-    const most = Math.max(...f.paths.map(p => p.terms.length));
-    for (let i = 1; i <= F; i++) {
-      const use = Math.max(1, Math.round(most ** (i / F))); // geometric: 1 term -> all terms
-      yield f.paths.map(p => ({ k: 0, t: tier, p: round2(curve(p.terms, Math.min(use, p.terms.length), p.n)) }));
-    }
-  } else if (mode === 'trace') {
-    if (f.paths.length !== 1) die('--animate trace needs --single (one path)');
-    const { terms, n } = f.paths[0], C = num('circles', 40);
-    for (let i = 1; i <= F; i++) {
-      const T = i / F, m = Math.max(2, Math.round(n * T)), drawn = [];
-      for (let j = 0; j <= m; j++) { const q = evalSeries(terms, (T * j) / m); drawn.push(q.x, q.y); }
-      const { x, y, chain } = evalSeries(terms, T, terms.length, true);
-      const els = [{ k: 0, t: tier, p: round2(drawn) }];
-      if (i < F) {
-        const arm = [];
-        for (const [cx, cy] of chain.slice(0, C)) arm.push(cx, cy);
-        arm.push(x, y);
-        els.push({ k: 0, t: tier + 1, p: round2(arm) });
-        for (const [cx, cy, r] of chain.slice(1, C)) if (r > 1.5) els.push({ k: 2, t: tier + 1, p: round2([cx - r, cy - r, cx + r, cy + r]) });
-      }
-      yield els;
-    }
-  } else if (mode) die(`unknown --animate ${mode} (grow|trace)`);
+// Trace: the epicycles travel as a ghost (shown to everyone, never saved);
+// each stroke is committed as soon as the pen lifts at its end.
+async function fourierTrace({ a, place, st, rb }, tier, del) {
+  const ms = num('duration', 10) * 1000, C = num('circles', 40), gw = tier + 2, t0 = Date.now(), acks = [];
+  let next = 0, first = true;
+  const commit = upTo => {
+    const add = [];
+    while (next < st.length && st[next].end <= upTo) add.push({ id: newId(), k: 0, t: tier, p: st[next++].p });
+    if (add.length || (first && del.length)) { acks.push(op(add.length ? add : [], first ? del : [])); first = false; }
+  };
+  for (;;) {
+    const s = Math.min(1, (Date.now() - t0) / ms), t = s * a.N;
+    commit(Math.floor(t));
+    if (s >= 1) break;
+    let g = epicycleGhost(a, t, place, C);
+    // then back along the stroke being drawn, so it shows before it is committed
+    for (let j = Math.min(a.N - 1, Math.floor(t)), c = 0; j >= 0 && a.pen[j] && c < 600; j--, c++) g.push(...place.f(rb.xs[j], rb.ys[j]).map(v => Math.round(v * 100) / 100));
+    if (g.length > 39000) g = g.slice(0, 39000);
+    send({ t: 'g', k: 0, w: gw, p: g });
+    await sleep(66);
+  }
+  send({ t: 'g' });
+  await Promise.all(acks);
+  return next;
 }
 
 async function main() {
   const tier = flags.tier !== undefined ? +flags.tier : 0;
   if (cmd === 'fourier' && !rest[0]) die('fourier: give an image path');
   if (cmd === 'fourier' && flags.preview) {
-    writeFileSync(flags.preview, previewSvg(fourierFinal(fourierFit()), widthOf(tier)));
+    writeFileSync(flags.preview, previewSvg(fourierSetup(null).st.map(x => x.p), widthOf(tier)));
     log(`wrote preview ${flags.preview} (nothing sent)`);
     process.exit(0);
   }
@@ -415,23 +413,29 @@ async function main() {
     for (let i = 0; i < add.length; i += 2000) await op(add.slice(i, i + 2000), i ? [] : replace);
     console.log(`added ${add.length} strokes${replace.length ? `, removed ${replace.join(' ')}` : ''}`);
   } else if (cmd === 'fourier') {
-    const f = fourierFit();
-    let prev = flags.replace === 'all' ? els.map(e => e.id) : flags.replace ? String(flags.replace).split(',').map(Number) : [];
-    if (flags.animate) {
-      const gap = 1000 / num('fps', 8);
-      let i = 0;
-      for (const frame of fourierFrames(f, tier)) {
-        const t0 = Date.now(), add = frame.map(e => ({ ...e, id: newId() }));
-        await op(add, prev); // swap the previous frame for this one in one step
+    const f = fourierSetup(hello.b), del = flags.replace === 'all' ? els.map(e => e.id) : flags.replace ? String(flags.replace).split(',').map(Number) : [];
+    if (!f.st.length) die('fourier: nothing to draw');
+    if (flags.animate === 'trace' || flags.animate === true) {
+      const n = await fourierTrace(f, tier, del);
+      console.log(`traced ${n} strokes`);
+    } else if (flags.animate === 'grow') {
+      // Frames of the series with more and more terms; each swaps out the previous one.
+      const F = num('frames', 24), gap = (num('duration', 6) * 1000) / F;
+      let prev = del, add = [];
+      for (let i = 1; i <= F; i++) {
+        const t1 = Date.now(), use = Math.max(2, Math.round(f.use ** (i / F)));
+        add = strokes(f.a, rebuild(f.a, use), f.place, 0.5).map(x => ({ id: newId(), k: 0, t: tier, p: x.p })).slice(0, 2000);
+        await op(add, prev);
         prev = add.map(e => e.id);
-        if (++i % 10 === 0) log(`frame ${i}`);
-        await sleep(Math.max(0, gap - (Date.now() - t0)));
+        await sleep(Math.max(0, gap - (Date.now() - t1)));
       }
-      console.log(`animated ${i} frames; final ids: ${prev.join(' ')}`);
+      console.log(`grew in ${F} frames; ${add.length} strokes left`);
+    } else if (flags.animate) {
+      die(`unknown --animate ${flags.animate} (trace|grow)`);
     } else {
-      const add = fourierFinal(f).map(p => ({ id: newId(), k: 0, t: tier, p }));
-      await op(add, prev);
-      console.log(`added ${add.length} strokes: ${add.map(e => e.id).join(' ')}`);
+      const add = f.st.map(x => ({ id: newId(), k: 0, t: tier, p: x.p }));
+      for (let i = 0; i < add.length; i += 2000) await op(add.slice(i, i + 2000), i ? [] : del);
+      console.log(`added ${add.length} strokes`);
     }
   } else if (cmd === 'add') {
     const list = JSON.parse(readFileSync(rest[0], 'utf8'));

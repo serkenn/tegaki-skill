@@ -46,18 +46,23 @@ node "$SKILL/scripts/tegaki.mjs" <room> del <id> [<id> ...]    # 要素を削除
 ## 画像をフーリエ級数で描く（`fourier`）
 
 ```sh
-node "$SKILL/scripts/tegaki.mjs" <room> fourier image.png [--terms 60] [--single] [--width 600] [--x N] [--y N]
-     [--threshold 0-255] [--invert] [--paths 40] [--animate grow|trace] [--fps 8] [--frames N] [--circles 40]
-     [--replace ids|all] [--preview out.svg]
+node "$SKILL/scripts/tegaki.mjs" <room> fourier image.png [--terms N] [--animate trace|grow] [--duration 10] [--circles 40]
+     [--frames 24] [--outline [--threshold 0-255] [--invert]] [--width W --x N --y N] [--replace ids|all] [--preview out.svg]
 ```
 
-- 画像（PNG/JPEG。それ以外は macOS の `sips` で変換）を二値化（既定は大津の方法。少ない側を「線」とみなす）し、
-  marching squares で輪郭を取り、輪郭ごとに低い周波数 ±`--terms` 項のフーリエ級数で描き直す。`--paths` は使う輪郭の数（長い順）。
-- `--single` は全輪郭を最近傍順につないだ 1 本の道を近似する（一筆書き）。シルエットやロゴ向き。文字の多い画像は崩れる。
-- `--animate grow` は項数を 1 から増やしていくフレーム、`--animate trace` は回転する円（エピサイクル）が線をなぞるフレーム（`--single` が必要）。
-  1 フレーム = 前のフレームの削除と追加を 1 回の操作で送る。最後に完成形の線だけが残る。
-- `--width` は描く幅（紙の座標）。`--x`/`--y` は左上。省くと原点中心。
-- まず `--preview out.svg` で見た目を確かめてから送る。
+1. 線を取り出す: 既定は Canny エッジ検出（ぼかし → Sobel → 細線化 → ヒステリシス）で、エッジの画素をたどって線にする。
+   `--outline` は二値化した形の輪郭（塗りつぶされたシルエットやロゴ向き。袋文字になる）。
+2. 全部の線を、近い端から順に 1 本の閉じた道につなぐ。線と線のあいだの移動は「ペンを上げた区間」として描かない。
+3. 道を等間隔に標本化して FFT する（N は 2 の累乗、最大 16384）。項は振幅の大きい順。
+   `--terms` を省くと全項で元の線をそのまま再現し、少なくすると滑らかになる。
+4. 位置は、相手の画面に見えている範囲（`dump` の `view`）の 70% に収まるよう中央に置く。`--width`/`--x`/`--y` で指定もできる。
+
+アニメーション:
+- `--animate trace`: 回転する円（エピサイクル）と描きかけの線をゴースト（`{t:'g'}`。全員の画面に自分の色で出るが保存されない）で約 15fps で流し、
+  1 本描き終わるたびにその線を確定する。`--duration` 秒（既定 10）、`--circles` 個（既定 40）の円を表示。最後にゴーストを消す。
+- `--animate grow`: 項数を少しずつ増やしたフレームを要素として差し替える（取り消し履歴に残る）。`--frames`・`--duration`（既定 6 秒）。
+
+まず `--preview out.svg` で見た目を確かめてから送る（プレビューは既定の範囲に合わせる）。
 
 ## 自分がホストになる（`host`）
 
