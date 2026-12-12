@@ -130,7 +130,7 @@ async function connect() {
   try {
     await ask({ a: 'offer', n, sdp: pc.localDescription.sdp });
   } catch (e) {
-    die(e.status === 404 ? 'room not open: ask the host to open 共同編集 in the browser' : e.message);
+    die(e.status === 404 ? 'room not open: the host must have 共同編集 open, and the id changes every time it is started (get a fresh link via リンクをコピー)' : e.message);
   }
   for (let i = 0; i < TRIES; i++) {
     await sleep(POLL_MS);
