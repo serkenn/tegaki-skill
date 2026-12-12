@@ -10,7 +10,7 @@
 //                   [--n 65536] [--spacing 0.6] [--animate trace|grow] [--duration 10] [--circles 40] [--frames 24] [--replace ids|all] [--preview out.svg]
 //   node tegaki.mjs <room-url|id> add elements.json
 //   node tegaki.mjs <room-url|id> del <id> [<id> ...]
-//   node tegaki.mjs host [--room id] [--load els.json] [--save out.json] [hand options] ["text to write"]
+//   node tegaki.mjs host [--room id] [--load els.json] [--save out.json] [--paint ghosts.json] [hand options] ["text to write"]
 //
 // A room only exists while its host is running. Normally the host is the
 // browser tab that pressed 共同編集を開始 (and it stops answering while the tab is
@@ -125,6 +125,7 @@ const helloP = new Promise(r => (resolveHello = r));
 
 function send(m) { link0.send(m); }
 function onMsg(m) {
+  if (process.env.TEGAKI_DEBUG && (m.t === 'r' || m.t === 'g')) log(`recv ${m.t}`, m.t === 'r' ? JSON.stringify(m.who) : `by=${m.by} pts=${(m.p || []).length / 2}`);
   if (m.t === 'i') {
     lane = m.lane;
     last = Math.max(last, m.top || 0);
@@ -250,18 +251,35 @@ async function host(tier) {
   if (rest.length) for (const p of await handStrokes()) { const el = { id: newId(), k: 0, t: tier, p }; live.set(el.id, el); }
   const top = () => Math.max(last, ...live.keys());
   const cast = (m, but) => { for (const p of peers.values()) if (p !== but) p.l.send(m); };
-  const roster = () => cast({ t: 'r', who: [[0], ...[...peers.keys()].map(l => [l])] });
+  // Colour trick: guests draw a peer's ghost in PEERS[lane % 4]. Listing lanes nobody
+  // holds in the roster and sending ghosts "by" them shows lines in those colours.
+  // Ghosts are never saved, and each lane shows one polyline.
+  const HUE = { green: 0, purple: 1, pink: 2, brown: 3 }, paints = new Map(); // lane -> ghost
+  if (flags.paint) {
+    const free = [...Array(LANES - 1).keys()].map(i => LANES - 1 - i); // 15..1
+    for (const g of JSON.parse(readFileSync(flags.paint, 'utf8'))) {
+      const hue = typeof g.color === 'number' ? g.color % 4 : HUE[g.color];
+      if (hue === undefined) die(`paint: unknown color ${g.color} (green|purple|pink|brown|0-3)`);
+      const i = free.findIndex(l => l % 4 === hue);
+      if (i < 0) die(`paint: no lane left for ${g.color}`);
+      const [lane] = free.splice(i, 1);
+      paints.set(lane, { t: 'g', k: g.k ?? 0, w: g.w ?? tier, p: g.p, by: lane });
+    }
+    log(`paint: ${paints.size} coloured line(s) on lanes ${[...paints.keys()].join(',')}`);
+  }
+  const roster = () => cast({ t: 'r', who: [[0], ...[...peers.keys(), ...paints.keys()].sort((a, b) => a - b).map(l => [l])] });
   const view = () => { const b = bbox(live.values()); return b ? [b.x0 - 40, b.y0 - 40, b.x1 + 40, b.y1 + 40] : [-480, -360, 480, 360]; };
   const on = {
     open(l) {
       let n = 1;
-      while (peers.has(n)) n++;
+      while (peers.has(n) || paints.has(n)) n++;
       if (n >= LANES) return l.close();
       const p = (l.p = { l, lane: n });
       peers.set(n, p);
       l.send({ t: 'i', lane: n, top: top(), els: [...live.values()], b: view() });
       for (const [h, v] of pics) l.send({ t: 'm', h, ...v });
       roster();
+      for (const g of paints.values()) l.send(g);
       log(`guest joined (lane ${n}, ${peers.size} guest(s))`);
     },
     msg(l, m) {
