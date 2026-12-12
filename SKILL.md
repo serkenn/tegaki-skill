@@ -46,14 +46,15 @@ node "$SKILL/scripts/tegaki.mjs" <room> del <id> [<id> ...]    # 要素を削除
 ## 画像をフーリエ級数で描く（`fourier`）
 
 ```sh
-node "$SKILL/scripts/tegaki.mjs" <room> fourier image.png [--terms N] [--animate trace|grow] [--duration 10] [--circles 40]
+node "$SKILL/scripts/tegaki.mjs" <room> fourier image.png [--terms N] [--n 65536] [--spacing 0.6] [--animate trace|grow] [--duration 10] [--circles 40]
      [--frames 24] [--outline [--threshold 0-255] [--invert]] [--width W --x N --y N] [--replace ids|all] [--preview out.svg]
 ```
 
 1. 線を取り出す: 既定は Canny エッジ検出（ぼかし → Sobel → 細線化 → ヒステリシス）で、エッジの画素をたどって線にする。
    `--outline` は二値化した形の輪郭（塗りつぶされたシルエットやロゴ向き。袋文字になる）。
 2. 全部の線を、近い端から順に 1 本の閉じた道につなぐ。線と線のあいだの移動は「ペンを上げた区間」として描かない。
-3. 道を等間隔に標本化して FFT する（N は 2 の累乗、最大 16384）。項は振幅の大きい順。
+3. 道を等間隔（`--spacing`、既定 0.6px）に標本化して FFT する（N は 2 の累乗、上限 `--n`、既定 65536）。
+   ログの「px apart」が標本の間隔。元画像の解像度より細かくしても線は細かくならない。項は振幅の大きい順。
    `--terms` を省くと全項で元の線をそのまま再現し、少なくすると滑らかになる。
 4. 位置は、相手の画面に見えている範囲（`dump` の `view`）の 70% に収まるよう中央に置く。`--width`/`--x`/`--y` で指定もできる。
 

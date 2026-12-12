@@ -230,7 +230,7 @@ function resample({ pts, pen }, spacing, maxN) {
     im[k] = pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * f;
     up[k] = pen[i];
   }
-  return { re, im, pen: up, N };
+  return { re, im, pen: up, N, L };
 }
 
 // In-place radix-2 FFT (inverse: conjugate trick, caller divides by N).
@@ -265,7 +265,7 @@ function fft(re, im, inverse = false) {
  * @returns {{ N, pen: Uint8Array, coef: {f, re, im, amp}[], w, h, box: [x0,y0,x1,y1], chains }}
  *          coef is sorted: the constant term first, then by amplitude.
  */
-export function analyze(path, { outline = false, threshold, invert = false, detail = 800, spacing = 0.6, maxN = 16384, hi = 0.7 } = {}) {
+export function analyze(path, { outline = false, threshold, invert = false, detail = 800, spacing = 0.6, maxN = 65536, hi = 0.7 } = {}) {
   const { w, h, g } = gray(loadImage(path), detail);
   let chains;
   if (outline) {
@@ -285,7 +285,7 @@ export function analyze(path, { outline = false, threshold, invert = false, deta
   const coef = [];
   for (let k = 0; k < N; k++) { const r = re[k] / N, i = im[k] / N; coef.push({ f: k <= N / 2 ? k : k - N, re: r, im: i, amp: Math.hypot(r, i) }); }
   coef.sort((a, b) => (a.f === 0 ? -1 : b.f === 0 ? 1 : b.amp - a.amp));
-  return { N, pen: R.pen, coef, w, h, box: [x0, y0, x1, y1], chains: chains.length };
+  return { N, pen: R.pen, coef, w, h, box: [x0, y0, x1, y1], chains: chains.length, gap: R.L / N };
 }
 
 // Scale + offset from image pixels to paper coordinates: fit the drawing's box

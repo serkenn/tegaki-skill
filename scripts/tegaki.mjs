@@ -7,7 +7,7 @@
 //   node tegaki.mjs <room-url|id> text "文字列" [--x N] [--y N] [--tier T]
 //   node tegaki.mjs <room-url|id> hand "文字列" [--x N] [--y N] [--size 56] [--tier 0] [--seed N] [--brush] [--vertical] [--wobble 1] [--replace id,id|all] [--preview out.svg]
 //   node tegaki.mjs <room-url|id> fourier image.png [--terms N] [--outline [--threshold 0-255] [--invert]] [--width W --x N --y N]
-//                   [--animate trace|grow] [--duration 10] [--circles 40] [--frames 24] [--replace ids|all] [--preview out.svg]
+//                   [--n 65536] [--spacing 0.6] [--animate trace|grow] [--duration 10] [--circles 40] [--frames 24] [--replace ids|all] [--preview out.svg]
 //   node tegaki.mjs <room-url|id> add elements.json
 //   node tegaki.mjs <room-url|id> del <id> [<id> ...]
 //   node tegaki.mjs host [--room id] [--load els.json] [--save out.json] [hand options] ["text to write"]
@@ -344,12 +344,12 @@ const num = (k, d) => (flags[k] !== undefined ? +flags[k] : d);
 function fourierSetup(view) {
   const a = analyze(rest[0], {
     outline: !!flags.outline, threshold: flags.threshold !== undefined ? +flags.threshold : undefined, invert: !!flags.invert,
-    detail: num('detail', 800), hi: num('edges', 0.7),
+    detail: num('detail', 800), hi: num('edges', 0.7), maxN: num('n', 65536), spacing: num('spacing', 0.6),
   });
   const place = placement(a, { target: view || undefined, width: flags.width !== undefined ? +flags.width : undefined, x: flags.x !== undefined ? +flags.x : undefined, y: flags.y !== undefined ? +flags.y : undefined });
   const use = Math.min(a.N, num('terms', a.N));
   const rb = rebuild(a, use), st = strokes(a, rb, place);
-  log(`fourier: ${a.chains} line(s) -> N=${a.N} samples, ${use} terms, ${st.length} stroke(s), scale ${place.k.toFixed(3)}`);
+  log(`fourier: ${a.chains} line(s) -> N=${a.N} samples (${a.gap.toFixed(2)} px apart), ${use} terms, ${st.length} stroke(s), scale ${place.k.toFixed(3)}`);
   return { a, place, use, st, rb };
 }
 
