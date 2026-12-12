@@ -153,6 +153,12 @@ function op(add, del = []) {
   });
 }
 
+// Wait for `p`, or give up with `msg` after `ms` (the timer is cleared once `p` settles).
+function within(p, ms, msg) {
+  let t;
+  return Promise.race([p, new Promise(() => { t = setTimeout(() => die(msg), ms); })]).finally(() => clearTimeout(t));
+}
+
 async function connect() {
   pc = new RTCPeerConnection(ICE);
   dc = pc.createDataChannel('t');
@@ -180,8 +186,8 @@ async function connect() {
     if (r.sdp) {
       await pc.setRemoteDescription({ type: 'answer', sdp: r.sdp });
       const opened = new Promise(ok => { const t = setInterval(() => dc.readyState === 'open' && (clearInterval(t), ok()), 50); });
-      await Promise.race([opened, sleep(30000).then(() => die('datachannel did not open'))]);
-      await Promise.race([helloP, sleep(15000).then(() => die('no initial state from host'))]);
+      await within(opened, 30000, 'datachannel did not open');
+      await within(helloP, 15000, 'no initial state from host');
       return;
     }
   }
